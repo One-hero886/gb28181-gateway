@@ -85,6 +85,12 @@ cmake --build build-release -j
 - 收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时经 `signalfd` 按 `HttpServer → StreamManager(发 BYE 回收端口) → SipServer → EventLoop` 顺序优雅停机，ASan/LSan 下零泄漏退出。
 - 打开浏览器访问 `http://<server_ip>:8080/` 即可查看在线设备并用 `flv.js` 实时播放；也可使用 `ffplay http://<server_ip>:8080/live/<20位DeviceID>.flv`。
 
+### 2.4 公网实播效果预览
+
+阿里云 ECS 公网实播（`gb_simulator --start-seq 65520 --reorder 15 --seed 42` 经 `SIP 5060` + 公网 EIP 动态偶数 RTP 端口回环，`flv.js` 实时解码含 B 帧 H.264 Main 码流，`rtp_lost=0`）：
+
+![HTTP-FLV 实时预览](docs/assets/playback.png)
+
 ---
 
 ## 3. 配置说明（`gateway.toml`）
