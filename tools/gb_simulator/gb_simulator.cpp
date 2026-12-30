@@ -299,7 +299,9 @@ bool GbSimulator::Start(std::string* err) {
     sockaddr_in rtp_bind{};
     rtp_bind.sin_family = AF_INET;
     rtp_bind.sin_port = htons(0);
-    ::inet_pton(AF_INET, bind_ip.c_str(), &rtp_bind.sin_addr);
+    // Always bind RTP sender to INADDR_ANY so local SIP (127.0.0.1) can still push RTP
+    // to a cloud server's public_ip advertised in INVITE SDP without EINVAL.
+    rtp_bind.sin_addr.s_addr = htonl(INADDR_ANY);
     if (::bind(rtp_fd_, reinterpret_cast<const sockaddr*>(&rtp_bind), sizeof(rtp_bind)) != 0) {
         if (err) *err = "failed to bind simulator RTP UDP socket";
         ::close(rtp_fd_);
