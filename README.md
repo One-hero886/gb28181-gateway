@@ -161,3 +161,17 @@ bash scripts/e2e_verify.sh --keep-artifacts
 - 全程 ASan/UBSan 零越界、零泄漏核验。
 
 > **安全提示**：`gb_simulator` 通过 `--password` 命令行参数传入密码**仅限本地测试与验收使用**。在生产环境中，切勿通过命令行参数传递明文密码（可能被同机用户通过 `ps` 或 `/proc/<pid>/cmdline` 读取）；网关配置应写入配置文件并限制文件权限（例如 `chmod 600 gateway.toml`）。
+
+---
+
+## 6. 性能实测（2 核 2 GiB Release）
+
+基于阿里云 2 核 2 GiB ECS（Ubuntu 24.04、`build-release` `-DENABLE_ASAN=OFF`、样本 `640×360@25fps` 含 B 帧约 `4.5 Mbps`、`scripts/bench.sh` 每档持续 60s）实测结果（完整数据与分析见 [docs/BENCHMARK.md](docs/BENCHMARK.md)）：
+
+- **并发吞吐（1 / 4 / 8 / 16 / 32 路）**：
+  - `1 路`：CPU `1.0%`，RSS 均值 `6.3 MiB`，RTP 丢包 `0`，聚合吞吐 `4.68 Mbps`
+  - `16 路`：CPU `11.0%`，RSS 均值 `20.7 MiB`，RTP 丢包 `0`，聚合吞吐 `74.87 Mbps`
+  - `32 路`：CPU `19.4%`，RSS 均值 `34.3 MiB`（峰值 `36.1 MiB`），RTP 丢包 `18 / 835,655`（`0.0022%`），总帧数 `47,377`，聚合吞吐 **`149.12 Mbps`**
+- **首帧延迟（10 次采样中位数）**：
+  - 冷启动（含 `INVITE/200/ACK` + 首帧出图）：**`44.14 ms`**（范围 `43.97–44.34 ms`）
+  - 中途 1-GOP 秒开：**`1.70 ms`**（范围 `1.12–2.63 ms`）
