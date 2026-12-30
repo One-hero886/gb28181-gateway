@@ -70,6 +70,7 @@ public:
     void CheckTimeouts(uint64_t now_ms);
 
     std::optional<DeviceSession> FindDevice(const std::string& device_id) const;
+    std::vector<DeviceSession> ListDevices() const;
     size_t OnlineCount() const;
     size_t PendingNonceCount() const;
     const DeviceManagerConfig& config() const { return config_; }

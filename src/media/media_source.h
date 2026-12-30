@@ -11,7 +11,8 @@ namespace gb28181 {
 
 class MediaSource {
 public:
-    static constexpr size_t kDefaultMaxGopBytes = 8 * 1024 * 1024;
+    // Kept at 2MB so mid-stream 1-GOP fast-start replay always fits under default 4MB slow-client cap.
+    static constexpr size_t kDefaultMaxGopBytes = 2 * 1024 * 1024;
     static constexpr size_t kMaxGopFrames = 600;
     using ReadyCallback = std::function<void()>;
 

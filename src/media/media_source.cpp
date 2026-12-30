@@ -94,20 +94,16 @@ void MediaSource::AddSink(MediaSink* sink) {
     const auto pps_copy = pps_;
     const auto gop_copy = gop_frames_;
 
+    const uint64_t initial_ver = sinks_version_;
     sink->OnStreamReady();
     if (guard.destroyed) return;
+    if (sinks_version_ != initial_ver && !IsSinkRegistered(sink)) return;
 
-    if (IsSinkRegistered(sink)) {
-        sink->OnSequenceHeader(sps_copy, pps_copy);
-        if (guard.destroyed) return;
-    }
+    sink->OnSequenceHeader(sps_copy, pps_copy);
+    if (guard.destroyed) return;
 
-    uint64_t ver = sinks_version_;
     for (const auto& f : gop_copy) {
-        if (sinks_version_ != ver) {
-            if (!IsSinkRegistered(sink)) break;
-            ver = sinks_version_;
-        }
+        if (sinks_version_ != initial_ver && !IsSinkRegistered(sink)) break;
         sink->OnVideoFrame(f);
         if (guard.destroyed) return;
     }
@@ -147,12 +143,9 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t*
         const auto snapshot = sinks_;
         const auto sps_copy = sps_;
         const auto pps_copy = pps_;
-        uint64_t ver = sinks_version_;
+        const uint64_t initial_ver = sinks_version_;
         for (const auto& entry : snapshot) {
-            if (sinks_version_ != ver) {
-                if (!IsSinkRegistered(entry.sink)) continue;
-                ver = sinks_version_;
-            }
+            if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnSequenceHeader(sps_copy, pps_copy);
             if (guard.destroyed) return;
         }
@@ -189,16 +182,15 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t*
         const auto snapshot = sinks_;
         const auto sps_copy = sps_;
         const auto pps_copy = pps_;
-        uint64_t ver = sinks_version_;
+        const uint64_t initial_ver = sinks_version_;
         for (const auto& entry : snapshot) {
-            if (sinks_version_ != ver && !IsSinkRegistered(entry.sink)) continue;
-            ver = sinks_version_;
+            if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnStreamReady();
             if (guard.destroyed) return;
-            if (!IsSinkRegistered(entry.sink)) continue;
+            if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnSequenceHeader(sps_copy, pps_copy);
             if (guard.destroyed) return;
-            if (!IsSinkRegistered(entry.sink)) continue;
+            if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnVideoFrame(frame);
             if (guard.destroyed) return;
         }
@@ -212,15 +204,12 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t*
     }
 
     const auto snapshot = sinks_;
-    uint64_t ver = sinks_version_;
+    const uint64_t initial_ver = sinks_version_;
     for (const auto& entry : snapshot) {
         if (!frame->is_keyframe && entry.waiting_for_idr) {
             continue;
         }
-        if (sinks_version_ != ver) {
-            if (!IsSinkRegistered(entry.sink)) continue;
-            ver = sinks_version_;
-        }
+        if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
         entry.sink->OnVideoFrame(frame);
         if (guard.destroyed) return;
     }

@@ -377,6 +377,26 @@ void TestReentrantSinkRemovalSafety() {
     EXPECT_EQ(sinkD.error_count, 1);
     EXPECT_EQ(sinkE.error_count, 1);
     EXPECT_EQ(src.sink_count(), static_cast<size_t>(0));
+
+    // Case D: Mid-stream AddSink self-removal inside OnSequenceHeader must NOT invoke OnVideoFrame (UAF guard)
+    FakeSink sinkF;
+    sinkF.on_seq_hook = [&]() { src.RemoveSink(&sinkF); };
+    src.AddSink(&sinkF);
+    EXPECT_EQ(sinkF.ready_count, 1);
+    EXPECT_EQ(sinkF.sps_history.size(), static_cast<size_t>(1));
+    EXPECT_EQ(sinkF.frames.size(), static_cast<size_t>(0));
+    EXPECT_EQ(src.sink_count(), static_cast<size_t>(0));
+
+    // Case E: PushAnnexBFrame fan-out where sink1 removes sink3 (skipping sink2) must NOT dispatch to sink3
+    FakeSink s1, s2, s3;
+    src.AddSink(&s1);
+    src.AddSink(&s2);
+    src.AddSink(&s3);
+    s1.on_frame_hook = [&](const gb28181::MediaFramePtr&) { src.RemoveSink(&s3); };
+    const size_t s3_before = s3.frames.size();
+    const auto au_p3 = MakeAnnexB({{0x41, 0x9A, 0x33}});
+    src.PushAnnexBFrame(120, 120, au_p3.data(), au_p3.size());
+    EXPECT_EQ(s3.frames.size(), s3_before);
 }
 
 } // namespace

@@ -144,6 +144,18 @@ std::optional<DeviceSession> DeviceManager::FindDevice(const std::string& device
     return it->second;
 }
 
+std::vector<DeviceSession> DeviceManager::ListDevices() const {
+    std::vector<DeviceSession> out;
+    out.reserve(devices_.size());
+    for (const auto& kv : devices_) {
+        out.push_back(kv.second);
+    }
+    std::sort(out.begin(), out.end(), [](const DeviceSession& a, const DeviceSession& b) {
+        return a.device_id < b.device_id;
+    });
+    return out;
+}
+
 size_t DeviceManager::OnlineCount() const {
     return devices_.size();
 }

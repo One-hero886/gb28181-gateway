@@ -4,11 +4,11 @@
 
 **Blocked by:** 04: 按需 INVITE 点播、StreamSession 状态隔离与 MediaSource 分发
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `FlvMuxer` 输出的 13B 文件头严格等于 `46 4C 56 01 01 00 00 00 09 00 00 00 00`（样本 D1）
-- [ ] 给定 `SPS(4B) + PPS(5B)` 输出 40B `AVC Sequence Header` Tag 字节与 `PrevTagSize = 0x24` 精确匹配（样本 D2）
-- [ ] `dts_ms = 0x01020304` 时 Tag Header 字节 `[4..7]` 严格等于 `02 03 04 01`，防 4.66 小时回绕（样本 D3）
-- [ ] HTTP Chunked 封装 13B Header 严格等于 `"d\r\n" + <13B> + "\r\n"`（样本 D4），且响应含 `Content-Type: video/x-flv`、`Transfer-Encoding: chunked`、`Access-Control-Allow-Origin: *`
-- [ ] 单连接待发缓冲超过 `4MB`（测试可配小阈值）时立即断开该慢客户端，同流另一正常客户端继续零丢帧收流
-- [ ] `GET /api/streams` 返回合法 JSON（含在线设备、活跃流、RTP 丢包/重排/帧数统计），`GET /` 返回可加载 `flv.js` 的预览页
+- [x] `FlvMuxer` 输出的 13B 文件头严格等于 `46 4C 56 01 01 00 00 00 09 00 00 00 00`（样本 D1）
+- [x] 给定 `SPS(4B) + PPS(5B)` 输出 40B `AVC Sequence Header` Tag 字节与 `PrevTagSize = 0x24` 精确匹配（样本 D2）
+- [x] `dts_ms = 0x01020304` 时 Tag Header 字节 `[4..7]` 严格等于 `02 03 04 01`，防 4.66 小时回绕（样本 D3）
+- [x] HTTP Chunked 封装 13B Header 严格等于 `"d\r\n" + <13B> + "\r\n"`（样本 D4），且响应含 `Content-Type: video/x-flv`、`Transfer-Encoding: chunked`、`Access-Control-Allow-Origin: *`
+- [x] 单连接待发缓冲超过 `4MB`（测试可配小阈值）时立即断开该慢客户端，同流另一正常客户端继续零丢帧收流
+- [x] `GET /api/streams` 返回合法 JSON（含在线设备、活跃流、RTP 丢包/重排/帧数统计），`GET /` 返回可加载 `flv.js` 的预览页

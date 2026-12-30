@@ -60,6 +60,14 @@ add_library(gw_media STATIC
 target_include_directories(gw_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_media PUBLIC gw_demux gw_rtp gw_sip gw_reactor gw_compile_options)
 
+add_library(gw_http_flv STATIC
+    src/http_flv/flv_muxer.cpp
+    src/http_flv/http_codec.cpp
+    src/http_flv/http_server.cpp
+)
+target_include_directories(gw_http_flv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_http_flv PUBLIC gw_media gw_sip gw_reactor gw_compile_options)
+
 enable_testing()
 
 add_executable(test_rtp_packet tests/test_rtp_packet.cpp)
@@ -109,3 +117,15 @@ add_test(NAME media_source COMMAND test_media_source)
 add_executable(test_stream_manager tests/test_stream_manager.cpp)
 target_link_libraries(test_stream_manager PRIVATE gw_media gw_sip gw_rtp gw_demux gw_reactor)
 add_test(NAME stream_manager COMMAND test_stream_manager)
+
+add_executable(test_flv_muxer tests/test_flv_muxer.cpp)
+target_link_libraries(test_flv_muxer PRIVATE gw_http_flv)
+add_test(NAME flv_muxer COMMAND test_flv_muxer)
+
+add_executable(test_http_codec tests/test_http_codec.cpp)
+target_link_libraries(test_http_codec PRIVATE gw_http_flv)
+add_test(NAME http_codec COMMAND test_http_codec)
+
+add_executable(test_http_flv_server tests/test_http_flv_server.cpp)
+target_link_libraries(test_http_flv_server PRIVATE gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
+add_test(NAME http_flv_server COMMAND test_http_flv_server)
