@@ -35,6 +35,22 @@ add_library(gw_demux STATIC
 target_include_directories(gw_demux PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_demux PUBLIC gw_compile_options)
 
+add_library(gw_common STATIC
+    src/common/md5.cpp
+    src/common/config.cpp
+)
+target_include_directories(gw_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_common PUBLIC gw_compile_options)
+
+add_library(gw_sip STATIC
+    src/sip/sip_message.cpp
+    src/sip/sip_auth.cpp
+    src/sip/device_manager.cpp
+    src/sip/sip_server.cpp
+)
+target_include_directories(gw_sip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_sip PUBLIC gw_common gw_reactor gw_compile_options)
+
 enable_testing()
 
 add_executable(test_rtp_packet tests/test_rtp_packet.cpp)
@@ -60,3 +76,15 @@ add_test(NAME ps_demuxer COMMAND test_ps_demuxer)
 add_executable(test_rtp_to_ps_demux tests/test_rtp_to_ps_demux.cpp)
 target_link_libraries(test_rtp_to_ps_demux PRIVATE gw_rtp gw_demux)
 add_test(NAME rtp_to_ps_demux COMMAND test_rtp_to_ps_demux)
+
+add_executable(test_common_sip_codec tests/test_common_sip_codec.cpp)
+target_link_libraries(test_common_sip_codec PRIVATE gw_common gw_sip)
+add_test(NAME common_sip_codec COMMAND test_common_sip_codec)
+
+add_executable(test_device_manager tests/test_device_manager.cpp)
+target_link_libraries(test_device_manager PRIVATE gw_common gw_sip)
+add_test(NAME device_manager COMMAND test_device_manager)
+
+add_executable(test_sip_server tests/test_sip_server.cpp)
+target_link_libraries(test_sip_server PRIVATE gw_common gw_sip gw_reactor)
+add_test(NAME sip_server COMMAND test_sip_server)
