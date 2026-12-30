@@ -29,6 +29,12 @@ add_library(gw_rtp STATIC
 target_include_directories(gw_rtp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_rtp PUBLIC gw_reactor gw_compile_options)
 
+add_library(gw_demux STATIC
+    src/demux/ps_demuxer.cpp
+)
+target_include_directories(gw_demux PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_demux PUBLIC gw_compile_options)
+
 enable_testing()
 
 add_executable(test_rtp_packet tests/test_rtp_packet.cpp)
@@ -42,3 +48,15 @@ add_test(NAME rtp_reorder COMMAND test_rtp_reorder)
 add_executable(test_event_loop_rtp tests/test_event_loop_rtp.cpp)
 target_link_libraries(test_event_loop_rtp PRIVATE gw_rtp gw_reactor)
 add_test(NAME event_loop_rtp COMMAND test_event_loop_rtp)
+
+add_executable(test_h264_utils tests/test_h264_utils.cpp)
+target_link_libraries(test_h264_utils PRIVATE gw_demux)
+add_test(NAME h264_utils COMMAND test_h264_utils)
+
+add_executable(test_ps_demuxer tests/test_ps_demuxer.cpp)
+target_link_libraries(test_ps_demuxer PRIVATE gw_demux)
+add_test(NAME ps_demuxer COMMAND test_ps_demuxer)
+
+add_executable(test_rtp_to_ps_demux tests/test_rtp_to_ps_demux.cpp)
+target_link_libraries(test_rtp_to_ps_demux PRIVATE gw_rtp gw_demux)
+add_test(NAME rtp_to_ps_demux COMMAND test_rtp_to_ps_demux)

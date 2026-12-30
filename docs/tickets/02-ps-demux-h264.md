@@ -4,10 +4,10 @@
 
 **Blocked by:** 01: RTP 接收、端口池与 16 位回绕重排
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 通过 MPEG-2 Pack Header（14B）、System Header（15B）及 24B PSM（`0xE0→H.264`, `0xC0→G.711A`）十六进制样本验收（样本 C1）
-- [ ] 通过 20B Video PES 样本验收，正确拼出 33 位 `pts_90k = 45000`（`500ms`）并安全忽略音频 PES（`0xC0`）与 H.265 流（样本 C2）
-- [ ] 通过跨 PES 起始码撕裂样本验收：前 PES 尾 `00 00` + 后 PES 头 `00 01 41 9A ...` 按任意 7B 小块喂入，完整吐出 2 帧、零截断（样本 C3）
-- [ ] `H264Utils` 优先匹配 4B 起始码再匹配 3B 起始码，通过 4-NALU（SPS/PPS/SEI/IDR）样本验收，无幽灵尾 `0x00`，IDR 转 AVCC 字节精确（样本 C4）
-- [ ] 可串联工单 01 的 `RtpReorderBuffer` 接收真实乱序 PS 流并输出完整 H.264 帧序列，ASan/UBSan 零错误
+- [x] 通过 MPEG-2 Pack Header（14B）、System Header（15B）及 24B PSM（`0xE0→H.264`, `0xC0→G.711A`）十六进制样本验收（样本 C1）
+- [x] 通过 20B Video PES 样本验收，正确拼出 33 位 `pts_90k = 45000`（`500ms`）并安全忽略音频 PES（`0xC0`）与 H.265 流（样本 C2）
+- [x] 通过跨 PES 起始码撕裂样本验收：前 PES 尾 `00 00` + 后 PES 头 `00 01 41 9A ...` 按任意 7B 小块喂入，完整吐出 2 帧、零截断（样本 C3）
+- [x] `H264Utils` 优先匹配 4B 起始码再匹配 3B 起始码，通过 4-NALU（SPS/PPS/SEI/IDR）样本验收，无幽灵尾 `0x00`，IDR 转 AVCC 字节精确（样本 C4）
+- [x] 可串联工单 01 的 `RtpReorderBuffer` 接收真实乱序 PS 流并输出完整 H.264 帧序列，ASan/UBSan 零错误
