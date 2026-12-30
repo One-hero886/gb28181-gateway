@@ -1,6 +1,11 @@
 build/
+build-release/
 *.o
 *.a
 *.log
+*.ps
+*.flv
+*.pcap
 compile_commands.json
+gateway-public.toml
 方案A.md
