@@ -17,7 +17,15 @@ struct DigestAuthParams {
     std::string cnonce;
 };
 
+struct DigestChallengeParams {
+    std::string realm;
+    std::string nonce;
+    std::string algorithm;
+    std::string qop;
+};
+
 bool ParseAuthorizationHeader(std::string_view header, DigestAuthParams& out);
+bool ParseWwwAuthenticateHeader(std::string_view header, DigestChallengeParams& out);
 
 // RFC 2617 Digest MD5: supports both no-qop and qop=auth (with nc + cnonce).
 std::string ComputeDigestResponse(std::string_view username,

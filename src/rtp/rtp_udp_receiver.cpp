@@ -38,8 +38,8 @@ bool RtpUdpReceiver::Start() {
     fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd_ < 0) return false;
 
-    int reuse = 1;
-    setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    // Do not set SO_REUSEADDR on unicast UDP (ADR-0003): UDP has no TIME_WAIT, and SO_REUSEADDR
+    // lets bind() silently overlap another UDP socket instead of triggering StreamManager's port skip.
     if (recv_buf_bytes_ > 0) {
         setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &recv_buf_bytes_, sizeof(recv_buf_bytes_));
     }

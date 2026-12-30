@@ -153,9 +153,8 @@ bool SipServer::Start() {
         return false;
     }
 
-    const int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
+    // Do not set SO_REUSEADDR on unicast UDP: UDP has no TIME_WAIT, and SO_REUSEADDR
+    // lets duplicate instances bind the same SIP port silently instead of failing fast.
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = ::htons(config_.bind_port);

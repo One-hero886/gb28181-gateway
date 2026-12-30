@@ -376,6 +376,22 @@ void TestReviewRegressions() {
         assert(frames[2].pts_90k == 16200);
     }
 
+    // 2c. Untimestamped AU after a B-frame stream P-frame (PTS > DTS) must not carry forward stale CTS
+    {
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+        std::vector<uint8_t> s;
+        AppendBytes(s, BuildPes(0xE0, 23400, 9000, {
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x9E, 0x02
+        }));
+        demuxer.Feed(s.data(), s.size());
+        demuxer.Flush();
+        assert(frames.size() == 2);
+        assert(frames[0].pts_90k == 23400 && frames[0].dts_90k == 9000);
+        assert(frames[1].dts_90k == 12600 && frames[1].pts_90k == 12600);
+    }
+
     // 2b. Untimestamped SPS/PPS PES + timestamped IDR PES in same AU maps IDR's PTS to the AU
     {
         std::vector<PsVideoFrame> frames;

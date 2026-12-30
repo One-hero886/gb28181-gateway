@@ -485,8 +485,8 @@ void PsDemuxer::ExtractAccessUnits(bool flush_all) {
                 dts_90k = pts_queue_.front().dts_90k;
                 pts_queue_.pop_front();
             } else if (has_emitted_frame_) {
-                pts_90k += kDefaultFrameDuration90k;
                 dts_90k += kDefaultFrameDuration90k;
+                pts_90k = dts_90k;
             }
 
             last_emitted_pts_90k_ = pts_90k;

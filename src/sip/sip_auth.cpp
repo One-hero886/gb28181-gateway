@@ -37,9 +37,7 @@ bool ConstantTimeEqualLowerHex(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-} // namespace
-
-bool ParseAuthorizationHeader(std::string_view header, DigestAuthParams& out) {
+bool ParseDigestHeaderCommon(std::string_view header, DigestAuthParams& out) {
     out = DigestAuthParams{};
     size_t i = 0;
     while (i < header.size() && (header[i] == ' ' || header[i] == '\t')) {
@@ -128,9 +126,30 @@ bool ParseAuthorizationHeader(std::string_view header, DigestAuthParams& out) {
             out.cnonce = std::move(val);
         }
     }
+    return true;
+}
 
+} // namespace
+
+bool ParseAuthorizationHeader(std::string_view header, DigestAuthParams& out) {
+    if (!ParseDigestHeaderCommon(header, out)) {
+        return false;
+    }
     return !out.username.empty() && !out.realm.empty() && !out.nonce.empty() &&
            !out.uri.empty() && !out.response.empty();
+}
+
+bool ParseWwwAuthenticateHeader(std::string_view header, DigestChallengeParams& out) {
+    out = DigestChallengeParams{};
+    DigestAuthParams parsed;
+    if (!ParseDigestHeaderCommon(header, parsed)) {
+        return false;
+    }
+    out.realm = std::move(parsed.realm);
+    out.nonce = std::move(parsed.nonce);
+    out.algorithm = std::move(parsed.algorithm);
+    out.qop = std::move(parsed.qop);
+    return !out.realm.empty() && !out.nonce.empty();
 }
 
 std::string ComputeDigestResponse(std::string_view username,

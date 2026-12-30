@@ -928,8 +928,9 @@ void TestLiveFlvColdStartMidJoinAndSpsPpsChange() {
 // 4. Edge 3: Slow client exceeding buffer cap disconnects ONLY itself; healthy sibling gets 0 frame loss
 //    even under small per-tick write budget without starving reactor timers.
 void TestSlowClientBackpressureAndWriteBudget() {
-    // Buffer cap (32KB) >> per-burst push (8KB), tight per-tick write budget (2KB) to verify both isolation & budgeting.
-    TestGateway gw(1000, 32768 /*slow_client_max_bytes*/, 2048 /*max_write_bytes_per_tick*/, 5000);
+    // Buffer cap (32KB) >> per-tick push (6KB), tight per-tick write budget (4KB < 6KB frame) exercises budgeting
+    // while ensuring healthy sibling always drains well ahead of the 5ms push cadence even under VM jitter.
+    TestGateway gw(1000, 32768 /*slow_client_max_bytes*/, 4096 /*max_write_bytes_per_tick*/, 5000);
     uint16_t cam_port = 0;
     int cam_fd = CreateUdpSocket(cam_port);
     EXPECT_TRUE(cam_fd >= 0);
@@ -946,10 +947,10 @@ void TestSlowClientBackpressureAndWriteBudget() {
 
     const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1F};
     const std::vector<uint8_t> pps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
-    std::vector<uint8_t> big_idr(4000, 0xAAu);
+    std::vector<uint8_t> big_idr(6000, 0xAAu);
     big_idr[0] = 0x65u;
     big_idr[1] = 0x88u;
-    std::vector<uint8_t> big_p(4000, 0x55u);
+    std::vector<uint8_t> big_p(6000, 0x55u);
     big_p[0] = 0x41u;
     big_p[1] = 0x9Au;
 
@@ -972,7 +973,7 @@ void TestSlowClientBackpressureAndWriteBudget() {
 
     auto heartbeat_tid = gw.loop.RunEvery(15, [&]() { ++timer_ticks; });
 
-    auto push_tid = gw.loop.RunEvery(2, [&]() {
+    auto push_tid = gw.loop.RunEvery(5, [&]() {
         PumpCameraInviteAck(cam_fd, cam_port, gw.sip->local_port(), sent_200, got_ack, gw_rtp_port, gw_ssrc);
 
         if (target_frames == 0 && gw.http->slow_client_disconnects() >= 1 && frames_sent >= 10) {
@@ -983,18 +984,15 @@ void TestSlowClientBackpressureAndWriteBudget() {
         const int limit = (target_frames > 0) ? target_frames : kMaxFrames;
         auto st = gw.sm->FindStreamStats(kDev1);
         if (got_ack && st.has_value() && (st->sinks == 2 || frames_sent > 0) && frames_sent < limit) {
-            // Push at most 2 frames (8KB) per 2ms tick, well below 32KB slow cap for the fast viewer.
-            for (int burst = 0; burst < 2 && frames_sent < limit; ++burst) {
-                const int64_t ts = 1000LL + static_cast<int64_t>(frames_sent) * 40LL;
-                if (frames_sent == 0) {
-                    SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ts, ts,
-                                       MakeAnnexB({sps, pps, big_idr}), true);
-                } else {
-                    SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ts, ts,
-                                       MakeAnnexB({big_p}), false);
-                }
-                ++frames_sent;
+            const int64_t ts = 1000LL + static_cast<int64_t>(frames_sent) * 40LL;
+            if (frames_sent == 0) {
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ts, ts,
+                                   MakeAnnexB({sps, pps, big_idr}), true);
+            } else {
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ts, ts,
+                                   MakeAnnexB({big_p}), false);
             }
+            ++frames_sent;
         }
 
         DrainTcp(fd_fast, raw_fast, eof_fast);

@@ -68,6 +68,25 @@ add_library(gw_http_flv STATIC
 target_include_directories(gw_http_flv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_http_flv PUBLIC gw_media gw_sip gw_reactor gw_compile_options)
 
+add_library(gw_sim_core STATIC
+    tools/gb_simulator/ps_rtp_packetizer.cpp
+    tools/gb_simulator/gb_simulator.cpp
+)
+target_include_directories(gw_sim_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/gb_simulator ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_sim_core PUBLIC gw_rtp gw_sip gw_common gw_reactor gw_compile_options)
+
+add_library(gw_app STATIC
+    src/app/gateway_app.cpp
+)
+target_include_directories(gw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_app PUBLIC gw_http_flv gw_media gw_sip gw_rtp gw_common gw_reactor gw_compile_options)
+
+add_executable(gb28181_gateway src/main.cpp)
+target_link_libraries(gb28181_gateway PRIVATE gw_app)
+
+add_executable(gb_simulator tools/gb_simulator/main.cpp)
+target_link_libraries(gb_simulator PRIVATE gw_sim_core)
+
 enable_testing()
 
 add_executable(test_rtp_packet tests/test_rtp_packet.cpp)
@@ -129,3 +148,11 @@ add_test(NAME http_codec COMMAND test_http_codec)
 add_executable(test_http_flv_server tests/test_http_flv_server.cpp)
 target_link_libraries(test_http_flv_server PRIVATE gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
 add_test(NAME http_flv_server COMMAND test_http_flv_server)
+
+add_executable(test_gb_simulator_rtp tests/test_gb_simulator_rtp.cpp)
+target_link_libraries(test_gb_simulator_rtp PRIVATE gw_sim_core gw_rtp)
+add_test(NAME gb_simulator_rtp COMMAND test_gb_simulator_rtp)
+
+add_executable(test_gateway_e2e tests/test_gateway_e2e.cpp)
+target_link_libraries(test_gateway_e2e PRIVATE gw_app gw_sim_core gw_http_flv gw_demux gw_reactor)
+add_test(NAME gateway_e2e COMMAND test_gateway_e2e)

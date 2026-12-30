@@ -1,0 +1,27 @@
+# gb28181-gateway v1 default configuration
+
+[sip]
+sip_ip = "0.0.0.0"
+sip_port = 5060
+sip_domain = "3402000000"
+sip_id = "34020000002000000001"
+public_ip = "127.0.0.1"
+# Required: set password = "" explicitly to disable SIP Digest MD5 auth for local debug.
+password = "12345678"
+keepalive_timeout_ms = 90000
+nonce_ttl_ms = 30000
+
+[rtp]
+rtp_port_min = 10000
+rtp_port_max = 20000
+rtp_reorder_window = 64
+rtp_reorder_timeout_ms = 40
+
+[stream]
+invite_timeout_ms = 5000
+upstream_timeout_ms = 10000
+idle_timeout_ms = 15000
+
+[http]
+http_port = 8080
+slow_client_max_bytes = 4194304
