@@ -26,6 +26,13 @@ public:
     bool Start();
     void Stop();
 
+    void SetExpectedSsrc(uint32_t ssrc) {
+        if (ssrc != expected_ssrc_) {
+            expected_ssrc_ = ssrc;
+            reorder_.Reset();
+        }
+    }
+
     int fd() const { return fd_; }
     uint16_t port() const { return port_; }
     const RtpReorderStats& stats() const { return reorder_.stats(); }

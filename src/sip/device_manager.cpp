@@ -72,6 +72,13 @@ RegisterResult DeviceManager::HandleRegister(const std::string& device_id,
     }
 
     const uint32_t granted = std::min(requested_expires_sec, config_.max_register_expires_sec);
+    bool superseded = false;
+    auto existing = devices_.find(device_id);
+    if (existing != devices_.end() &&
+        (existing->second.peer_ip != peer_ip || existing->second.peer_port != peer_port)) {
+        superseded = true;
+    }
+
     DeviceSession session;
     session.device_id = device_id;
     session.peer_ip = peer_ip;
@@ -80,7 +87,7 @@ RegisterResult DeviceManager::HandleRegister(const std::string& device_id,
     session.register_expires_at_ms = now_ms + static_cast<uint64_t>(granted) * 1000ULL;
     devices_[device_id] = std::move(session);
 
-    return RegisterResult{200, "", granted, false};
+    return RegisterResult{200, "", granted, false, superseded};
 }
 
 bool DeviceManager::HandleKeepalive(const std::string& device_id,

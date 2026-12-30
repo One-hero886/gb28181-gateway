@@ -31,6 +31,12 @@ struct SipMessage {
 // (via/from/to/call-id/cseq), CSeq method mismatch, and Content-Length mismatch.
 bool ParseSipMessage(std::string_view raw, SipMessage& out, size_t max_bytes = kMaxSipMessageBytes);
 
+// Builds a SIP request with the given headers and exact Content-Length.
+std::string BuildSipRequest(std::string_view method,
+                            std::string_view request_uri,
+                            const std::vector<std::pair<std::string, std::string>>& headers,
+                            std::string_view body = "");
+
 // Builds a SIP response preserving ALL Via headers in original order, plus From, To (adding tag if absent),
 // Call-ID, CSeq, optional extra_headers, and exact Content-Length.
 std::string BuildSipResponse(const SipMessage& req,

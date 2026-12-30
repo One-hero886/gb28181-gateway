@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: RTP 接收、端口池与 16 位回绕重排, 02: MPEG-PS 解封装与 H.264 AU/AVCC 输出, 03: SIP UDP 5060 设备注册、Digest MD5 鉴权与心跳保活
 
-**Status:** ready-for-agent
+**Status:** done
 
 **State machine (from SPEC-v1):**
 ```text
@@ -15,8 +15,8 @@ Init ──(首观众订阅: 分端口+INVITE+5s定时器)──► Inviting ─
                                                                             (15s内新观众接入则返回 Streaming)
 ```
 
-- [ ] `INVITE` SDP 包含 `c=IN IP4 <public_ip>`、`m=video <even_port> RTP/AVP 96`、`a=rtpmap:96 PS/90000` 及 10 位十进制 `y=`，解析为 `uint32_t` 与 RTP 头 SSRC 严格一致（样本 A3）；收到 `200 OK` 立刻回带 `To tag` 的 `ACK`
-- [ ] 冷启动首位 `FakeSink` 订阅触发 `INVITE`，首帧 `SPS/PPS + IDR` 到达后收到 `OnStreamReady` 与帧数据；离线设备立即回调 `404`；`5s`（可配置缩短）超时回调 `504` 并归还 UDP 端口
-- [ ] 中途加入的第 2 个 `FakeSink` 立即收到最新 `SPS/PPS` 与最近 1 个 GOP 缓存
-- [ ] 活跃流连续 `10s` 无 RTP 包时仅销毁该 `StreamSession`、关闭其所有 Sink、发 `BYE` 并归还端口，另一路并行流零受影响
-- [ ] 最后一个 Sink 断开后进入 `IdleWait`：`15s` 内有新 Sink 接入取消定时器复用流；到期仍无观众发 `BYE` 并使 `PortPool` 空闲数 100% 恢复；设备心跳超时离线时联动销毁其活跃流
+- [x] `INVITE` SDP 包含 `c=IN IP4 <public_ip>`、`m=video <even_port> RTP/AVP 96`、`a=rtpmap:96 PS/90000` 及 10 位十进制 `y=`，解析为 `uint32_t` 与 RTP 头 SSRC 严格一致（样本 A3）；收到 `200 OK` 立刻回带 `To tag` 的 `ACK`
+- [x] 冷启动首位 `FakeSink` 订阅触发 `INVITE`，首帧 `SPS/PPS + IDR` 到达后收到 `OnStreamReady` 与帧数据；离线设备立即回调 `404`；`5s`（可配置缩短）超时回调 `504` 并归还 UDP 端口
+- [x] 中途加入的第 2 个 `FakeSink` 立即收到最新 `SPS/PPS` 与最近 1 个 GOP 缓存
+- [x] 活跃流连续 `10s` 无 RTP 包时仅销毁该 `StreamSession`、关闭其所有 Sink、发 `BYE` 并归还端口，另一路并行流零受影响
+- [x] 最后一个 Sink 断开后进入 `IdleWait`：`15s` 内有新 Sink 接入取消定时器复用流；到期仍无观众发 `BYE` 并使 `PortPool` 空闲数 100% 恢复；设备心跳超时离线时联动销毁其活跃流

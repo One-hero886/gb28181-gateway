@@ -246,6 +246,31 @@ bool ParseSipMessage(std::string_view raw, SipMessage& out, size_t max_bytes) {
     return true;
 }
 
+std::string BuildSipRequest(std::string_view method,
+                            std::string_view request_uri,
+                            const std::vector<std::pair<std::string, std::string>>& headers,
+                            std::string_view body) {
+    std::string req;
+    req.reserve(512 + body.size());
+    req.append(method);
+    req += ' ';
+    req.append(request_uri);
+    req += " SIP/2.0\r\n";
+
+    for (const auto& kv : headers) {
+        req += kv.first;
+        req += ": ";
+        req += kv.second;
+        req += "\r\n";
+    }
+
+    req += "Content-Length: ";
+    req += std::to_string(body.size());
+    req += "\r\n\r\n";
+    req.append(body);
+    return req;
+}
+
 std::string BuildSipResponse(const SipMessage& req,
                              int status_code,
                              std::string_view reason,

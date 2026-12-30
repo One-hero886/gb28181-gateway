@@ -45,11 +45,20 @@ target_link_libraries(gw_common PUBLIC gw_compile_options)
 add_library(gw_sip STATIC
     src/sip/sip_message.cpp
     src/sip/sip_auth.cpp
+    src/sip/sdp.cpp
     src/sip/device_manager.cpp
     src/sip/sip_server.cpp
 )
 target_include_directories(gw_sip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_sip PUBLIC gw_common gw_reactor gw_compile_options)
+
+add_library(gw_media STATIC
+    src/media/media_source.cpp
+    src/media/stream_session.cpp
+    src/media/stream_manager.cpp
+)
+target_include_directories(gw_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_media PUBLIC gw_demux gw_rtp gw_sip gw_reactor gw_compile_options)
 
 enable_testing()
 
@@ -88,3 +97,15 @@ add_test(NAME device_manager COMMAND test_device_manager)
 add_executable(test_sip_server tests/test_sip_server.cpp)
 target_link_libraries(test_sip_server PRIVATE gw_common gw_sip gw_reactor)
 add_test(NAME sip_server COMMAND test_sip_server)
+
+add_executable(test_sip_invite_dialog tests/test_sip_invite_dialog.cpp)
+target_link_libraries(test_sip_invite_dialog PRIVATE gw_common gw_sip gw_reactor)
+add_test(NAME sip_invite_dialog COMMAND test_sip_invite_dialog)
+
+add_executable(test_media_source tests/test_media_source.cpp)
+target_link_libraries(test_media_source PRIVATE gw_media)
+add_test(NAME media_source COMMAND test_media_source)
+
+add_executable(test_stream_manager tests/test_stream_manager.cpp)
+target_link_libraries(test_stream_manager PRIVATE gw_media gw_sip gw_rtp gw_demux gw_reactor)
+add_test(NAME stream_manager COMMAND test_stream_manager)

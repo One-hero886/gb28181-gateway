@@ -20,6 +20,7 @@ private:
     uint16_t max_even_{0};
     std::vector<uint8_t> in_use_;
     size_t free_count_{0};
+    size_t next_idx_{0};
 };
 
 } // namespace gb28181

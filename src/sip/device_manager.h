@@ -37,6 +37,7 @@ struct RegisterResult {
     std::string challenge_nonce; // Set when status_code == 401
     uint32_t granted_expires{0}; // Set when status_code == 200 (0 for deregister, <= 3600)
     bool unregistered{false};    // True when Expires=0 removed an online device
+    bool superseded{false};      // True when re-REGISTER replaced an online device's peer_ip:port
 };
 
 class DeviceManager {

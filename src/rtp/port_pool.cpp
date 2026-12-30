@@ -21,12 +21,15 @@ PortPool::PortPool(uint16_t min_port, uint16_t max_port) {
 }
 
 std::optional<uint16_t> PortPool::AcquireEvenPort() {
-    if (free_count_ == 0) return std::nullopt;
-    // shortcut: linear scan over <= 5001 ports (~us); upgrade to freelist if pool exceeds tens of thousands
-    for (size_t i = 0; i < in_use_.size(); ++i) {
+    if (free_count_ == 0 || in_use_.empty()) return std::nullopt;
+    // shortcut: round-robin linear scan over <= 5001 ports (~us); upgrade to freelist if pool exceeds tens of thousands
+    const size_t n = in_use_.size();
+    for (size_t step = 0; step < n; ++step) {
+        const size_t i = (next_idx_ + step) % n;
         if (in_use_[i] == 0) {
             in_use_[i] = 1;
             free_count_--;
+            next_idx_ = (i + 1) % n;
             return static_cast<uint16_t>(min_even_ + i * 2);
         }
     }
