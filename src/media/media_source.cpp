@@ -118,7 +118,12 @@ void MediaSource::RemoveSink(MediaSink* sink) {
     }
 }
 
-void MediaSource::PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t* data, size_t len) {
+void MediaSource::PushAnnexBFrame(int64_t pts_ms,
+                                  int64_t dts_ms,
+                                  const uint8_t* data,
+                                  size_t len,
+                                  std::optional<int64_t> pts_90k,
+                                  std::optional<int64_t> dts_90k) {
     if (data == nullptr || len == 0) {
         return;
     }
@@ -165,6 +170,8 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t*
     frame->is_keyframe = avcc.is_keyframe;
     frame->pts_ms = pts_ms;
     frame->dts_ms = dts_ms;
+    frame->pts_90k = pts_90k.value_or(pts_ms * 90);
+    frame->dts_90k = dts_90k.value_or(dts_ms * 90);
     frame->avcc_payload = std::move(avcc.avcc_payload);
 
     ++total_frames_;

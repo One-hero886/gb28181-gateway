@@ -10,6 +10,8 @@ struct MediaFrame {
     bool is_keyframe{false};
     int64_t pts_ms{0};
     int64_t dts_ms{0};
+    int64_t pts_90k{0};
+    int64_t dts_90k{0};
     // AVCC format: SPS/PPS/AUD stripped, each NALU prefixed with 4-byte big-endian length.
     std::vector<uint8_t> avcc_payload;
 };

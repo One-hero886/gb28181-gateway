@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace gb28181 {
@@ -30,7 +31,12 @@ public:
     void RemoveSink(MediaSink* sink);
 
     // Converts Annex-B AU to immutable AVCC MediaFrame, updates SPS/PPS & bounded GOP, fans out.
-    void PushAnnexBFrame(int64_t pts_ms, int64_t dts_ms, const uint8_t* data, size_t len);
+    void PushAnnexBFrame(int64_t pts_ms,
+                         int64_t dts_ms,
+                         const uint8_t* data,
+                         size_t len,
+                         std::optional<int64_t> pts_90k = std::nullopt,
+                         std::optional<int64_t> dts_90k = std::nullopt);
 
     // Notifies all registered sinks and clears sink list safely (re-entrancy safe).
     void NotifyError(int http_status, const char* reason);

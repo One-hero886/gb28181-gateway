@@ -38,6 +38,7 @@ target_include_directories(gw_demux PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_demux PUBLIC gw_compile_options)
 
 add_library(gw_common STATIC
+    src/common/base64.cpp
     src/common/md5.cpp
     src/common/config.cpp
 )
@@ -70,6 +71,14 @@ add_library(gw_http_flv STATIC
 )
 target_include_directories(gw_http_flv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gw_http_flv PUBLIC gw_media gw_sip gw_reactor gw_compile_options)
+
+add_library(gw_rtsp STATIC
+    src/rtsp/rtsp_sdp.cpp
+    src/rtsp/rtsp_codec.cpp
+    src/rtsp/h264_rtp_packetizer.cpp
+)
+target_include_directories(gw_rtsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(gw_rtsp PUBLIC gw_common gw_media gw_rtp gw_compile_options)
 
 add_library(gw_sim_core STATIC
     tools/gb_simulator/ps_rtp_packetizer.cpp
@@ -183,3 +192,15 @@ add_test(NAME sip_catalog COMMAND test_sip_catalog)
 add_executable(test_catalog_multichannel_e2e tests/test_catalog_multichannel_e2e.cpp)
 target_link_libraries(test_catalog_multichannel_e2e PRIVATE gw_app gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
 add_test(NAME catalog_multichannel_e2e COMMAND test_catalog_multichannel_e2e)
+
+add_executable(test_rtsp_sdp_base64 tests/test_rtsp_sdp_base64.cpp)
+target_link_libraries(test_rtsp_sdp_base64 PRIVATE gw_rtsp gw_common gw_media gw_demux)
+add_test(NAME rtsp_sdp_base64 COMMAND test_rtsp_sdp_base64)
+
+add_executable(test_rtsp_codec tests/test_rtsp_codec.cpp)
+target_link_libraries(test_rtsp_codec PRIVATE gw_rtsp gw_rtp gw_common)
+add_test(NAME rtsp_codec COMMAND test_rtsp_codec)
+
+add_executable(test_h264_rtp_packetizer tests/test_h264_rtp_packetizer.cpp)
+target_link_libraries(test_h264_rtp_packetizer PRIVATE gw_rtsp gw_media gw_demux gw_rtp gw_common)
+add_test(NAME h264_rtp_packetizer COMMAND test_h264_rtp_packetizer)

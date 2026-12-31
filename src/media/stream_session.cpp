@@ -272,7 +272,9 @@ void StreamSession::OnPsVideoFrame(const PsVideoFrame& frame) {
     media_source_.PushAnnexBFrame(frame.pts_ms,
                                   frame.dts_ms,
                                   frame.annexb_data.data(),
-                                  frame.annexb_data.size());
+                                  frame.annexb_data.size(),
+                                  frame.pts_90k,
+                                  frame.dts_90k);
     if (guard.destroyed) return;
 
     if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {

@@ -1,5 +1,6 @@
 #include "http_flv/http_codec.h"
 
+#include "common/url_utils.h"
 #include "sip/sip_message.h"
 
 #include <algorithm>
@@ -12,55 +13,6 @@ namespace {
 
 bool IsUpperAlpha(char c) {
     return c >= 'A' && c <= 'Z';
-}
-
-bool IsCtl(char c) {
-    const auto u = static_cast<unsigned char>(c);
-    return u < 0x20u || u == 0x7Fu;
-}
-
-bool IsHeaderNameChar(char c) {
-    const auto u = static_cast<unsigned char>(c);
-    return u > 0x20u && u < 0x7Fu && c != ':';
-}
-
-char ToLowerAscii(char c) {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
-    }
-    return c;
-}
-
-bool ContainsPercentHex(std::string_view s, char hi, char lo) {
-    for (size_t i = 0; i + 2 < s.size(); ++i) {
-        if (s[i] == '%' &&
-            ToLowerAscii(s[i + 1]) == hi &&
-            ToLowerAscii(s[i + 2]) == lo) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool HasUnsafePath(std::string_view path) {
-    if (path.empty() || path.front() != '/') {
-        return true;
-    }
-    for (char c : path) {
-        if (c == '\\' || IsCtl(c)) {
-            return true;
-        }
-    }
-    if (path.find("..") != std::string_view::npos) {
-        return true;
-    }
-    if (ContainsPercentHex(path, '2', 'e') ||
-        ContainsPercentHex(path, '2', 'f') ||
-        ContainsPercentHex(path, '5', 'c') ||
-        ContainsPercentHex(path, '0', '0')) {
-        return true;
-    }
-    return false;
 }
 
 // Validates one UTF-8 sequence starting at s[i]; returns its byte length (1..4) or 0 if invalid.
@@ -152,29 +104,7 @@ bool ParseTransportQueryParam(std::string_view target,
     if (qpos == std::string_view::npos) {
         return true;
     }
-    std::string_view query = target.substr(qpos + 1);
-    while (!query.empty()) {
-        const size_t amp = query.find('&');
-        const std::string_view pair =
-            (amp == std::string_view::npos) ? query : query.substr(0, amp);
-        query = (amp == std::string_view::npos) ? std::string_view{} : query.substr(amp + 1);
-        if (pair.empty()) {
-            continue;
-        }
-        const size_t eq = pair.find('=');
-        const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
-        if (key == "transport") {
-            if (eq == std::string_view::npos) {
-                return false;
-            }
-            const auto mode = ParseQueryRtpTransportMode(pair.substr(eq + 1));
-            if (!mode.has_value()) {
-                return false;
-            }
-            out = *mode;
-        }
-    }
-    return true;
+    return ParseTransportQueryString(target.substr(qpos + 1), out);
 }
 
 } // namespace
@@ -232,7 +162,7 @@ HttpParseStatus ParseHttpRequest(std::string_view buf,
         return HttpParseStatus::Invalid;
     }
     for (char c : target) {
-        if (IsCtl(c)) {
+        if (IsAsciiCtl(c)) {
             return HttpParseStatus::Invalid;
         }
     }
@@ -280,7 +210,7 @@ HttpParseStatus ParseHttpRequest(std::string_view buf,
 }
 
 HttpRoute RouteHttpRequest(const HttpRequest& req) {
-    if (HasUnsafePath(req.path)) {
+    if (HasUnsafeUrlPath(req.path)) {
         return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
     }
 
