@@ -5,6 +5,7 @@
 #include "media/stream_manager.h"
 #include "reactor/event_loop.h"
 #include "rtp/port_pool.h"
+#include "rtsp/rtsp_server.h"
 #include "sip/sip_server.h"
 
 #include <cstddef>
@@ -37,6 +38,7 @@ public:
 
     uint16_t sip_port() const;
     uint16_t http_port() const;
+    uint16_t rtsp_port() const;
     size_t available_rtp_ports() const;
     size_t active_stream_count() const;
 
@@ -49,6 +51,7 @@ private:
     std::unique_ptr<SipServer> sip_server_;
     std::unique_ptr<StreamManager> stream_manager_;
     std::unique_ptr<HttpServer> http_server_;
+    std::unique_ptr<RtspServer> rtsp_server_;
 };
 
 } // namespace gb28181

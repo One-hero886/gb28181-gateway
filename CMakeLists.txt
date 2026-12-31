@@ -76,9 +76,10 @@ add_library(gw_rtsp STATIC
     src/rtsp/rtsp_sdp.cpp
     src/rtsp/rtsp_codec.cpp
     src/rtsp/h264_rtp_packetizer.cpp
+    src/rtsp/rtsp_server.cpp
 )
 target_include_directories(gw_rtsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(gw_rtsp PUBLIC gw_common gw_media gw_rtp gw_compile_options)
+target_link_libraries(gw_rtsp PUBLIC gw_common gw_media gw_rtp gw_reactor gw_compile_options)
 
 add_library(gw_sim_core STATIC
     tools/gb_simulator/ps_rtp_packetizer.cpp
@@ -91,7 +92,7 @@ add_library(gw_app STATIC
     src/app/gateway_app.cpp
 )
 target_include_directories(gw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(gw_app PUBLIC gw_http_flv gw_media gw_sip gw_rtp gw_common gw_reactor gw_compile_options)
+target_link_libraries(gw_app PUBLIC gw_http_flv gw_rtsp gw_media gw_sip gw_rtp gw_common gw_reactor gw_compile_options)
 
 add_executable(gb28181_gateway src/main.cpp)
 target_link_libraries(gb28181_gateway PRIVATE gw_app)
@@ -204,3 +205,7 @@ add_test(NAME rtsp_codec COMMAND test_rtsp_codec)
 add_executable(test_h264_rtp_packetizer tests/test_h264_rtp_packetizer.cpp)
 target_link_libraries(test_h264_rtp_packetizer PRIVATE gw_rtsp gw_media gw_demux gw_rtp gw_common)
 add_test(NAME h264_rtp_packetizer COMMAND test_h264_rtp_packetizer)
+
+add_executable(test_rtsp_server tests/test_rtsp_server.cpp)
+target_link_libraries(test_rtsp_server PRIVATE gw_app gw_http_flv gw_rtsp gw_media gw_sip gw_rtp gw_demux gw_common gw_reactor)
+add_test(NAME rtsp_server COMMAND test_rtsp_server)

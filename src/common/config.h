@@ -32,6 +32,8 @@ struct GatewayConfig {
     uint64_t idle_timeout_ms{15000};
 
     uint16_t http_port{8080};
+    uint16_t rtsp_port{8554}; // 0 disables RTSP server in GatewayApp
+    uint64_t rtsp_udp_session_timeout_ms{60000};
     size_t slow_client_max_bytes{4 * 1024 * 1024};
 };
 

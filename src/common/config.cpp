@@ -148,6 +148,10 @@ bool LoadConfigFromString(std::string_view content, GatewayConfig& out, std::str
             ok = ParseUint(val, out.idle_timeout_ms);
         } else if (key == "http_port") {
             ok = ParseUint(val, out.http_port);
+        } else if (key == "rtsp_port") {
+            ok = ParseUint(val, out.rtsp_port);
+        } else if (key == "rtsp_udp_session_timeout_ms") {
+            ok = ParseUint(val, out.rtsp_udp_session_timeout_ms);
         } else if (key == "slow_client_max_bytes") {
             ok = ParseUint(val, out.slow_client_max_bytes);
         } else {

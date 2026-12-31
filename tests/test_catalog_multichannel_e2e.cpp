@@ -341,6 +341,7 @@ void TestMultichannelConcurrentOff404V1FallbackApiAndCascade() {
     cfg.public_ip = "127.0.0.1";
     cfg.password = "";
     cfg.http_port = 0;
+    cfg.rtsp_port = 0;
     cfg.rtp_port_min = 16200;
     cfg.rtp_port_max = 16220;
     cfg.invite_timeout_ms = 1000;
@@ -558,6 +559,7 @@ void TestParentTimeoutAndSupersedeCascadeReclaim() {
         cfg.public_ip = "127.0.0.1";
         cfg.password = "";
         cfg.http_port = 0;
+        cfg.rtsp_port = 0;
         cfg.rtp_port_min = 16300;
         cfg.rtp_port_max = 16320;
         cfg.keepalive_timeout_ms = test_supersede ? 5000 : 220;
@@ -637,6 +639,7 @@ void TestCatalogRefreshOffAndRemovalTeardown() {
     cfg.public_ip = "127.0.0.1";
     cfg.password = "";
     cfg.http_port = 0;
+    cfg.rtsp_port = 0;
     cfg.rtp_port_min = 16400;
     cfg.rtp_port_max = 16420;
     cfg.invite_timeout_ms = 2000;

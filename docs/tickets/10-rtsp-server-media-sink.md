@@ -4,11 +4,11 @@
 
 **Blocked by:** 08: Catalog 目录查询、多通道领域模型与通道级点播, 09: RTSP 协议栈与 RFC 6184 H.264 零拷贝封包
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `RtspServer` 按 `rtsp_port`（默认 `8554`，`0` 禁用）启停，端口冲突 fail-fast，`GatewayApp` 停机顺序零泄漏
-- [ ] 冷启动 `DESCRIBE` 触发按需 `INVITE` 并挂起 `Pending`：首帧就绪返回含真实 `sprop-parameter-sets` 的 `200 OK`；超 `5s` 返回 `504` 并回收端口；离线通道返回 `404`；`DESCRIBE` 后放弃连接的客户端超时自动退订不漏流
-- [ ] TCP Interleaved 客户端在缓冲超 `4MB` 时仅断开该慢客，同流正常 HTTP-FLV 与 RTSP 观众零丢帧
-- [ ] UDP 单播客户端按 `client_port` 收流，超过 `rtsp_udp_session_timeout_ms`（测试缩短）无 `GET_PARAMETER`/保活时自动清理会话并允许流进入空闲回收
-- [ ] 同一通道并发接入 HTTP-FLV + RTSP(TCP) + RTSP(UDP) 仅触发 1 次国标 `INVITE`；全部观众退订后才进入 `idle_timeout_ms` 并发送 `BYE` 归还端口
-- [ ] 全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过
+- [x] `RtspServer` 按 `rtsp_port`（默认 `8554`，`0` 禁用）启停，端口冲突 fail-fast，`GatewayApp` 停机顺序零泄漏
+- [x] 冷启动 `DESCRIBE` 触发按需 `INVITE` 并挂起 `Pending`：首帧就绪返回含真实 `sprop-parameter-sets` 的 `200 OK`；超 `5s` 返回 `504` 并回收端口；离线通道返回 `404`；`DESCRIBE` 后放弃连接的客户端超时自动退订不漏流
+- [x] TCP Interleaved 客户端在缓冲超 `4MB` 时仅断开该慢客，同流正常 HTTP-FLV 与 RTSP 观众零丢帧
+- [x] UDP 单播客户端按 `client_port` 收流，超过 `rtsp_udp_session_timeout_ms`（测试缩短）无 `GET_PARAMETER`/保活时自动清理会话并允许流进入空闲回收
+- [x] 同一通道并发接入 HTTP-FLV + RTSP(TCP) + RTSP(UDP) 仅触发 1 次国标 `INVITE`；全部观众退订后才进入 `idle_timeout_ms` 并发送 `BYE` 归还端口
+- [x] 全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过

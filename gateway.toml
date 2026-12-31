@@ -29,3 +29,8 @@ idle_timeout_ms = 15000
 [http]
 http_port = 8080
 slow_client_max_bytes = 4194304
+
+[rtsp]
+# 0 disables RTSP server; default 8554 (requires TCP 8554 open in firewall)
+rtsp_port = 8554
+rtsp_udp_session_timeout_ms = 60000

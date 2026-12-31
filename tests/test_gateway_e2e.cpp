@@ -204,6 +204,7 @@ void TestBindFailureFastExit() {
     cfg1.sip_ip = "127.0.0.1";
     cfg1.sip_port = 0;
     cfg1.http_port = 0;
+    cfg1.rtsp_port = 0;
     cfg1.public_ip = "127.0.0.1";
     cfg1.password = "12345678";
     cfg1.rtp_port_min = 18100;
@@ -242,6 +243,7 @@ void TestFullLoopbackRegisterInviteFlvBye() {
     gw_cfg.sip_ip = "127.0.0.1";
     gw_cfg.sip_port = 0;
     gw_cfg.http_port = 0;
+    gw_cfg.rtsp_port = 0;
     gw_cfg.public_ip = "127.0.0.1";
     gw_cfg.password = "12345678";
     gw_cfg.rtp_port_min = 18000;
@@ -428,6 +430,7 @@ void TestRtpPortCollisionSkipAndWrongPasswordNoStorm() {
     gw_cfg.sip_ip = "127.0.0.1";
     gw_cfg.sip_port = 0;
     gw_cfg.http_port = 0;
+    gw_cfg.rtsp_port = 0;
     gw_cfg.public_ip = "127.0.0.1";
     gw_cfg.password = "correct-pass";
     gw_cfg.rtp_port_min = 18200;

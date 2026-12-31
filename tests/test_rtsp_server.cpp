@@ -1,0 +1,1840 @@
+#include "app/gateway_app.h"
+#include "common/config.h"
+#include "http_flv/flv_muxer.h"
+#include "media/stream_manager.h"
+#include "ps_test_helpers.h"
+#include "reactor/event_loop.h"
+#include "rtp/port_pool.h"
+#include "rtp/rtp_packet.h"
+#include "rtsp/rtsp_codec.h"
+#include "rtsp/rtsp_server.h"
+#include "sip/sdp.h"
+#include "sip/sip_message.h"
+#include "sip/sip_server.h"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <netinet/in.h>
+#include <string>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                            \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);             \
+            ++g_failures;                                                            \
+        }                                                                            \
+    } while (0)
+
+#define EXPECT_EQ(a, b)                                                              \
+    do {                                                                             \
+        const auto lhs_ = (a);                                                       \
+        const auto rhs_ = (b);                                                       \
+        if (lhs_ != rhs_) {                                                          \
+            std::fprintf(stderr, "FAIL line %d: %s != %s\n", __LINE__, #a, #b);      \
+            ++g_failures;                                                            \
+        }                                                                            \
+    } while (0)
+
+constexpr const char* kDev1 = "34020000001320000001";
+constexpr const char* kChOff = "34020000001320000102";
+constexpr const char* kDevOffline = "34020000001320000099";
+
+int CreateNonBlockingTcpClient(uint16_t port, int rcvbuf_bytes = 0) {
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (rcvbuf_bytes > 0) {
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf_bytes, sizeof(rcvbuf_bytes));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int CreateUdpSocket(uint16_t& out_port) {
+    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    out_port = ntohs(addr.sin_port);
+    return fd;
+}
+
+bool SendUdp(int fd, uint16_t dst_port, const uint8_t* data, size_t len) {
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(dst_port);
+    ::inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    return ::sendto(fd, data, len, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+           static_cast<ssize_t>(len);
+}
+
+bool SendUdpStr(int fd, uint16_t dst_port, const std::string& s) {
+    return SendUdp(fd, dst_port, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+bool RecvUdpStr(int fd, std::string& out) {
+    char buf[8192];
+    ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    out.assign(buf, static_cast<size_t>(n));
+    return true;
+}
+
+void SendAllTcp(int fd, const std::string& s) {
+    size_t off = 0;
+    while (off < s.size()) {
+        ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            ::usleep(1000);
+        } else {
+            break;
+        }
+    }
+}
+
+bool DrainTcp(int fd, std::string& out, bool& eof) {
+    char buf[8192];
+    bool got = false;
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            out.append(buf, static_cast<size_t>(n));
+            got = true;
+        } else if (n == 0) {
+            eof = true;
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
+            break;
+        }
+    }
+    return got;
+}
+
+std::string MakeRegisterRequest(const std::string& device_id,
+                                uint16_t local_port,
+                                uint16_t server_port,
+                                uint32_t cseq = 1) {
+    return "REGISTER sip:34020000002000000001@127.0.0.1:" + std::to_string(server_port) + " SIP/2.0\r\n"
+           "Via: SIP/2.0/UDP 127.0.0.1:" + std::to_string(local_port) + ";rport;branch=z9hG4bKreg" +
+           std::to_string(cseq) + "\r\n"
+           "From: <sip:" + device_id + "@3402000000>;tag=cam" + std::to_string(cseq) + "\r\n"
+           "To: <sip:" + device_id + "@3402000000>\r\n"
+           "Call-ID: reg-" + device_id + "-" + std::to_string(cseq) + "\r\n"
+           "CSeq: " + std::to_string(cseq) + " REGISTER\r\n"
+           "Contact: <sip:" + device_id + "@127.0.0.1:" + std::to_string(local_port) + ">\r\n"
+           "Expires: 3600\r\n"
+           "Content-Length: 0\r\n\r\n";
+}
+
+std::string MakeCatalogNotify(const std::string& device_id,
+                              uint16_t local_port,
+                              uint16_t server_port,
+                              uint32_t sn,
+                              const std::string& xml_body) {
+    return "MESSAGE sip:34020000002000000001@127.0.0.1:" + std::to_string(server_port) + " SIP/2.0\r\n"
+           "Via: SIP/2.0/UDP 127.0.0.1:" + std::to_string(local_port) + ";rport;branch=z9hG4bKcat" +
+           std::to_string(sn) + "\r\n"
+           "From: <sip:" + device_id + "@3402000000>;tag=cat" + std::to_string(sn) + "\r\n"
+           "To: <sip:34020000002000000001@3402000000>\r\n"
+           "Call-ID: cat-" + device_id + "-" + std::to_string(sn) + "\r\n"
+           "CSeq: 2 MESSAGE\r\n"
+           "Content-Type: Application/MANSCDP+xml\r\n"
+           "Content-Length: " + std::to_string(xml_body.size()) + "\r\n\r\n" + xml_body;
+}
+
+std::vector<uint8_t> BuildRtpPacket(uint16_t seq,
+                                    uint32_t ts_90k,
+                                    uint32_t ssrc,
+                                    const std::vector<uint8_t>& payload,
+                                    bool marker = false) {
+    std::vector<uint8_t> pkt;
+    pkt.reserve(12 + payload.size());
+    pkt.push_back(0x80u);
+    pkt.push_back(static_cast<uint8_t>((marker ? 0x80u : 0x00u) | 96u));
+    pkt.push_back(static_cast<uint8_t>((seq >> 8) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>(seq & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ts_90k >> 24) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ts_90k >> 16) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ts_90k >> 8) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>(ts_90k & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ssrc >> 24) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ssrc >> 16) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>((ssrc >> 8) & 0xFFu));
+    pkt.push_back(static_cast<uint8_t>(ssrc & 0xFFu));
+    pkt.insert(pkt.end(), payload.begin(), payload.end());
+    return pkt;
+}
+
+std::vector<uint8_t> MakeAnnexB(const std::vector<std::vector<uint8_t>>& nalus) {
+    std::vector<uint8_t> out;
+    for (const auto& n : nalus) {
+        out.push_back(0x00);
+        out.push_back(0x00);
+        out.push_back(0x00);
+        out.push_back(0x01);
+        out.insert(out.end(), n.begin(), n.end());
+    }
+    return out;
+}
+
+void SendPsFrameOverRtp(int udp_fd,
+                        uint16_t dst_port,
+                        uint32_t ssrc,
+                        uint16_t& seq,
+                        int64_t pts_ms,
+                        int64_t dts_ms,
+                        const std::vector<uint8_t>& annexb,
+                        bool include_psm) {
+    std::vector<uint8_t> ps;
+    gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader());
+    if (include_psm) {
+        gb28181_test::AppendBytes(ps, gb28181_test::SpecC1SystemHeader());
+        gb28181_test::AppendBytes(ps, gb28181_test::SpecC1Psm());
+    }
+    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, pts_ms * 90, dts_ms * 90, annexb));
+
+    const uint32_t ts_90k = static_cast<uint32_t>(pts_ms * 90);
+    for (size_t off = 0; off < ps.size(); off += 1200) {
+        const size_t n = std::min<size_t>(1200, ps.size() - off);
+        std::vector<uint8_t> chunk(ps.begin() + static_cast<std::ptrdiff_t>(off),
+                                   ps.begin() + static_cast<std::ptrdiff_t>(off + n));
+        const bool is_last = (off + n == ps.size());
+        auto rtp = BuildRtpPacket(seq++, ts_90k, ssrc, chunk, is_last);
+        (void)SendUdp(udp_fd, dst_port, rtp.data(), rtp.size());
+    }
+}
+
+void RegisterDevice(gb28181::EventLoop& loop,
+                    gb28181::SipServer& sip,
+                    int cam_fd,
+                    uint16_t cam_port,
+                    const std::string& device_id,
+                    const std::string* optional_catalog_xml = nullptr) {
+    EXPECT_TRUE(SendUdpStr(cam_fd, sip.local_port(), MakeRegisterRequest(device_id, cam_port, sip.local_port())));
+    bool registered = false;
+    bool sent_catalog = (optional_catalog_xml == nullptr);
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(cam_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg)) continue;
+            if (!msg.is_request && msg.status_code == 200) {
+                registered = true;
+            } else if (msg.is_request && msg.method == "MESSAGE" && !sent_catalog) {
+                SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+                auto sn_pos = msg.body.find("<SN>");
+                auto sn_end = msg.body.find("</SN>");
+                uint32_t sn = 1;
+                if (sn_pos != std::string::npos && sn_end != std::string::npos && sn_end > sn_pos + 4) {
+                    sn = static_cast<uint32_t>(std::stoul(msg.body.substr(sn_pos + 4, sn_end - sn_pos - 4)));
+                }
+                std::string xml = *optional_catalog_xml;
+                const std::string placeholder = "__SN__";
+                const size_t p = xml.find(placeholder);
+                if (p != std::string::npos) xml.replace(p, placeholder.size(), std::to_string(sn));
+                SendUdpStr(cam_fd, sip.local_port(), MakeCatalogNotify(device_id, cam_port, sip.local_port(), sn, xml));
+                sent_catalog = true;
+            }
+        }
+        if (registered && sent_catalog && sip.device_manager().FindDevice(device_id).has_value()) {
+            if (optional_catalog_xml == nullptr ||
+                sip.device_manager().FindDevice(device_id)->has_catalog) {
+                loop.Quit();
+            }
+        }
+    });
+    auto guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+    EXPECT_TRUE(registered);
+    EXPECT_TRUE(sent_catalog);
+}
+
+void TestConfigRtspFields() {
+    gb28181::GatewayConfig def_cfg;
+    EXPECT_EQ(def_cfg.rtsp_port, 8554);
+    EXPECT_EQ(def_cfg.rtsp_udp_session_timeout_ms, 60000u);
+
+    gb28181::GatewayConfig parsed;
+    std::string err;
+    EXPECT_TRUE(gb28181::LoadConfigFromString(
+        "password = \"\"\n"
+        "[rtsp]\n"
+        "rtsp_port = 554\n"
+        "rtsp_udp_session_timeout_ms = 30000\n",
+        parsed, &err));
+    EXPECT_EQ(parsed.rtsp_port, 554);
+    EXPECT_EQ(parsed.rtsp_udp_session_timeout_ms, 30000u);
+
+    gb28181::GatewayConfig disabled;
+    EXPECT_TRUE(gb28181::LoadConfigFromString(
+        "password = \"\"\n"
+        "rtsp_port = 0\n",
+        disabled, &err));
+    EXPECT_EQ(disabled.rtsp_port, 0);
+
+    gb28181::GatewayConfig bad;
+    EXPECT_TRUE(!gb28181::LoadConfigFromString(
+        "password = \"\"\n"
+        "rtsp_port = 70000\n",
+        bad, &err));
+
+    gb28181::GatewayConfig from_file;
+    const bool loaded_file = gb28181::LoadConfigFile("gateway.toml", from_file, &err) ||
+                             gb28181::LoadConfigFile("../gateway.toml", from_file, &err);
+    EXPECT_TRUE(loaded_file);
+    EXPECT_EQ(from_file.rtsp_port, 8554);
+    EXPECT_EQ(from_file.rtsp_udp_session_timeout_ms, 60000u);
+}
+
+void TestRtspLifecycleAndOptions() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15000, 15020);
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+    gb28181::StreamManager sm(loop, sip, pool);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+    EXPECT_TRUE(rtsp.local_port() > 0);
+
+    // Port conflict fail-fast
+    gb28181::RtspServerConfig dup_cfg = rcfg;
+    dup_cfg.bind_port = rtsp.local_port();
+    gb28181::RtspServer dup_rtsp(loop, sm, dup_cfg);
+    EXPECT_TRUE(!dup_rtsp.Start());
+
+    int client_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+    EXPECT_TRUE(client_fd >= 0);
+    SendAllTcp(client_fd,
+               "OPTIONS * RTSP/1.0\r\n"
+               "CSeq: 1\r\n"
+               "User-Agent: test\r\n\r\n");
+
+    std::string resp;
+    bool eof = false;
+    auto tid = loop.RunEvery(5, [&]() {
+        DrainTcp(client_fd, resp, eof);
+        if (resp.find("\r\n\r\n") != std::string::npos) {
+            loop.Quit();
+        }
+    });
+    auto guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_TRUE(resp.find("RTSP/1.0 200 OK\r\n") == 0);
+    EXPECT_TRUE(resp.find("CSeq: 1\r\n") != std::string::npos);
+    EXPECT_TRUE(resp.find("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n") != std::string::npos);
+
+    // Malformed / missing CSeq on second request -> 400
+    resp.clear();
+    SendAllTcp(client_fd, "OPTIONS * RTSP/1.0\r\n\r\n");
+    auto tid2 = loop.RunEvery(5, [&]() {
+        DrainTcp(client_fd, resp, eof);
+        if (resp.find("\r\n\r\n") != std::string::npos) loop.Quit();
+    });
+    auto guard2 = loop.RunAfter(1000, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid2);
+    loop.CancelTimer(guard2);
+    EXPECT_TRUE(resp.find("RTSP/1.0 400 Bad Request\r\n") == 0);
+
+    ::close(client_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestDescribeOfflineAndOffChannel404() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15030, 15050);
+    const size_t initial_ports = pool.FreeCount();
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+    gb28181::StreamManager sm(loop, sip, pool);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+
+    const std::string cat_xml =
+        "<?xml version=\"1.0\" encoding=\"GB2312\"?>\r\n"
+        "<Response><CmdType>Catalog</CmdType><SN>__SN__</SN>"
+        "<DeviceID>" + std::string(kDev1) + "</DeviceID>"
+        "<SumNum>1</SumNum><DeviceList Num=\"1\">"
+        "<Item><DeviceID>" + std::string(kChOff) + "</DeviceID><Name>CamOff</Name><Status>OFF</Status></Item>"
+        "</DeviceList></Response>";
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1, &cat_xml);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    auto do_describe = [&](const std::string& ch, int cseq) -> std::string {
+        int fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        EXPECT_TRUE(fd >= 0);
+        SendAllTcp(fd,
+                   "DESCRIBE rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + ch +
+                       " RTSP/1.0\r\nCSeq: " + std::to_string(cseq) + "\r\nAccept: application/sdp\r\n\r\n");
+        std::string resp;
+        bool eof = false;
+        auto tid = loop.RunEvery(5, [&]() {
+            DrainTcp(fd, resp, eof);
+            if (resp.find("\r\n\r\n") != std::string::npos || eof) loop.Quit();
+        });
+        auto guard = loop.RunAfter(1000, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+        ::close(fd);
+        return resp;
+    };
+
+    const std::string r_offline = do_describe(kDevOffline, 2);
+    EXPECT_TRUE(r_offline.find("RTSP/1.0 404 Not Found\r\n") == 0);
+    EXPECT_TRUE(r_offline.find("CSeq: 2\r\n") != std::string::npos);
+
+    const std::string r_off = do_describe(kChOff, 3);
+    EXPECT_TRUE(r_off.find("RTSP/1.0 404 Not Found\r\n") == 0);
+    EXPECT_TRUE(r_off.find("CSeq: 3\r\n") != std::string::npos);
+
+    // Verify 0 INVITEs sent to camera and 0 ports leaked
+    std::string extra;
+    bool got_invite = false;
+    while (RecvUdpStr(cam_fd, extra)) {
+        if (extra.find("INVITE ") == 0) got_invite = true;
+    }
+    EXPECT_TRUE(!got_invite);
+    EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+    EXPECT_EQ(pool.FreeCount(), initial_ports);
+
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestDescribeColdStartPendingAndSdp() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15060, 15080);
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 2000;
+    sm_cfg.idle_timeout_ms = 500;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    int client_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+    EXPECT_TRUE(client_fd >= 0);
+    SendAllTcp(client_fd,
+               "DESCRIBE rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1 +
+                   " RTSP/1.0\r\nCSeq: 3\r\nAccept: application/sdp\r\n\r\n");
+
+    const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    const std::vector<uint8_t> kIdr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+
+    bool sent_200 = false;
+    bool got_ack = false;
+    bool pushed_idr = false;
+    bool resp_before_idr = false;
+    uint16_t gw_rtp_port = 0;
+    uint32_t gw_ssrc = 0;
+    uint16_t rtp_seq = 1;
+    std::string resp;
+    bool eof = false;
+
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(cam_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+            if (msg.method == "INVITE" && !sent_200) {
+                gb28181::GbSdpInfo sdp;
+                if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                    gw_rtp_port = sdp.port;
+                    gw_ssrc = sdp.ssrc;
+                    const std::string ans = gb28181::BuildGbInviteSdp(
+                        "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                    SendUdpStr(cam_fd, sip.local_port(),
+                               gb28181::BuildSipResponse(
+                                   msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "cam1"));
+                    sent_200 = true;
+                }
+            } else if (msg.method == "ACK") {
+                got_ack = true;
+            }
+        }
+        DrainTcp(client_fd, resp, eof);
+        if (!pushed_idr && !resp.empty()) {
+            resp_before_idr = true;
+        }
+        if (got_ack && !pushed_idr) {
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                               MakeAnnexB({kSps, kPps, kIdr}), true);
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                               MakeAnnexB({{0x41, 0x9A, 0x22, 0x33}}), false);
+            pushed_idr = true;
+        }
+        const size_t hdr_end = resp.find("\r\n\r\n");
+        if (hdr_end != std::string::npos && resp.find("a=control:trackID=0") != std::string::npos) {
+            loop.Quit();
+        }
+    });
+    auto guard = loop.RunAfter(2000, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_TRUE(sent_200);
+    EXPECT_TRUE(got_ack);
+    EXPECT_TRUE(!resp_before_idr);
+    EXPECT_TRUE(resp.find("RTSP/1.0 200 OK\r\n") == 0);
+    EXPECT_TRUE(resp.find("CSeq: 3\r\n") != std::string::npos);
+    EXPECT_TRUE(resp.find("Content-Type: application/sdp\r\n") != std::string::npos);
+    const std::string expected_base =
+        "Content-Base: rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1 + "/\r\n";
+    EXPECT_TRUE(resp.find(expected_base) != std::string::npos);
+    EXPECT_TRUE(resp.find("profile-level-id=42C01F") != std::string::npos);
+    EXPECT_TRUE(resp.find("sprop-parameter-sets=Z0LAHw==,aMuAzLI=") != std::string::npos);
+    EXPECT_TRUE(resp.find("a=control:trackID=0\r\n") != std::string::npos);
+
+    ::close(client_fd);
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestDescribeColdStartTimeout504() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15090, 15110);
+    const size_t initial_ports = pool.FreeCount();
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 120;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    int client_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+    EXPECT_TRUE(client_fd >= 0);
+    SendAllTcp(client_fd,
+               "DESCRIBE rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1 +
+                   " RTSP/1.0\r\nCSeq: 4\r\n\r\n");
+
+    std::string resp;
+    bool eof = false;
+    auto tid = loop.RunEvery(5, [&]() {
+        DrainTcp(client_fd, resp, eof);
+        if (resp.find("\r\n\r\n") != std::string::npos) loop.Quit();
+    });
+    auto guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_TRUE(resp.find("RTSP/1.0 504 Gateway Timeout\r\n") == 0);
+    EXPECT_TRUE(resp.find("CSeq: 4\r\n") != std::string::npos);
+    EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+    EXPECT_EQ(pool.FreeCount(), initial_ports);
+
+    ::close(client_fd);
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestDescribeAbandonedDisconnectAndIdleTimeout() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15120, 15140);
+    const size_t initial_ports = pool.FreeCount();
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 2000;
+    sm_cfg.idle_timeout_ms = 80;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    rcfg.idle_setup_timeout_ms = 120;
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    // Subcase A: client disconnects while PendingDescribe -> stream cancelled & port returned
+    {
+        int fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        EXPECT_TRUE(fd >= 0);
+        SendAllTcp(fd,
+                   "DESCRIBE rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1 +
+                       " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        bool closed_client = false;
+        auto tid = loop.RunEvery(5, [&]() {
+            if (!closed_client && sm.ActiveStreamCount() == 1) {
+                ::close(fd);
+                fd = -1;
+                closed_client = true;
+            }
+            if (closed_client && sm.ActiveStreamCount() == 0 && pool.FreeCount() == initial_ports) {
+                loop.Quit();
+            }
+        });
+        auto guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+        if (fd >= 0) ::close(fd);
+        EXPECT_TRUE(closed_client);
+        EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+        EXPECT_EQ(pool.FreeCount(), initial_ports);
+        // Drain any leftover INVITE/CANCEL/BYE UDP packets on cam_fd
+        std::string drain;
+        while (RecvUdpStr(cam_fd, drain)) {}
+    }
+
+    // Subcase B: client gets DESCRIBE 200 OK then stays silent -> idle_setup_timeout_ms closes & reclaims
+    {
+        int fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        EXPECT_TRUE(fd >= 0);
+        SendAllTcp(fd,
+                   "DESCRIBE rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1 +
+                       " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+        const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+        const std::vector<uint8_t> kIdr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+        bool sent_200 = false;
+        bool got_ack = false;
+        bool pushed_idr = false;
+        bool got_bye = false;
+        uint16_t gw_rtp_port = 0;
+        uint32_t gw_ssrc = 0;
+        uint16_t rtp_seq = 1;
+        std::string resp;
+        bool eof = false;
+
+        auto tid = loop.RunEvery(5, [&]() {
+            std::string pkt;
+            while (RecvUdpStr(cam_fd, pkt)) {
+                gb28181::SipMessage msg;
+                if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+                if (msg.method == "INVITE" && !sent_200) {
+                    gb28181::GbSdpInfo sdp;
+                    if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                        gw_rtp_port = sdp.port;
+                        gw_ssrc = sdp.ssrc;
+                        const std::string ans = gb28181::BuildGbInviteSdp(
+                            "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                        SendUdpStr(cam_fd, sip.local_port(),
+                                   gb28181::BuildSipResponse(
+                                       msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "cam2"));
+                        sent_200 = true;
+                    }
+                } else if (msg.method == "ACK") {
+                    got_ack = true;
+                } else if (msg.method == "BYE") {
+                    got_bye = true;
+                    SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+                }
+            }
+            if (got_ack && !pushed_idr) {
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                                   MakeAnnexB({kSps, kPps, kIdr}), true);
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                                   MakeAnnexB({{0x41, 0x9A, 0x22, 0x33}}), false);
+                pushed_idr = true;
+            }
+            DrainTcp(fd, resp, eof);
+            if (eof && got_bye && sm.ActiveStreamCount() == 0 && pool.FreeCount() == initial_ports) {
+                loop.Quit();
+            }
+        });
+        auto guard = loop.RunAfter(2000, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+
+        EXPECT_TRUE(resp.find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(eof);
+        EXPECT_EQ(rtsp.idle_timeout_disconnects(), 1u);
+        EXPECT_TRUE(got_bye);
+        EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+        EXPECT_EQ(pool.FreeCount(), initial_ports);
+        ::close(fd);
+    }
+
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+struct ParsedRtspStream {
+    std::vector<std::string> responses;
+    std::vector<std::pair<uint8_t, std::vector<uint8_t>>> interleaved;
+};
+
+void ConsumeRtspClientStream(std::string& buf, ParsedRtspStream& out) {
+    while (!buf.empty()) {
+        if (buf[0] == '$') {
+            uint8_t ch = 0;
+            std::string_view payload;
+            size_t consumed = 0;
+            const auto st = gb28181::TryConsumeRtspInterleaved(buf, ch, payload, consumed);
+            if (st != gb28181::RtspParseStatus::Complete) break;
+            out.interleaved.emplace_back(
+                ch, std::vector<uint8_t>(payload.begin(), payload.end()));
+            buf.erase(0, consumed);
+            continue;
+        }
+        const size_t hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) break;
+        size_t content_len = 0;
+        const std::string hdrs = buf.substr(0, hdr_end + 4);
+        size_t pos = hdrs.find("Content-Length:");
+        if (pos != std::string::npos) {
+            size_t eol = hdrs.find("\r\n", pos);
+            content_len = static_cast<size_t>(std::stoul(hdrs.substr(pos + 15, eol - (pos + 15))));
+        }
+        if (buf.size() < hdr_end + 4 + content_len) break;
+        out.responses.push_back(buf.substr(0, hdr_end + 4 + content_len));
+        buf.erase(0, hdr_end + 4 + content_len);
+    }
+}
+
+std::string ExtractHeaderValue(const std::string& resp, const std::string& key) {
+    const std::string needle = key + ":";
+    size_t pos = resp.find(needle);
+    if (pos == std::string::npos) return {};
+    pos += needle.size();
+    while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\t')) ++pos;
+    const size_t eol = resp.find("\r\n", pos);
+    return (eol == std::string::npos) ? resp.substr(pos) : resp.substr(pos, eol - pos);
+}
+
+std::string ExtractSessionId(const std::string& resp) {
+    std::string s = ExtractHeaderValue(resp, "Session");
+    const size_t semi = s.find(';');
+    if (semi != std::string::npos) s.resize(semi);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+}
+
+struct DepacketizedNalu {
+    uint32_t ts_90k{0};
+    bool marker{false};
+    std::vector<uint8_t> data;
+};
+
+std::vector<DepacketizedNalu> DepacketizeRfc6184(const std::vector<std::vector<uint8_t>>& rtp_pkts) {
+    std::vector<DepacketizedNalu> out;
+    std::vector<uint8_t> fua_acc;
+    bool in_fua = false;
+    for (const auto& raw : rtp_pkts) {
+        gb28181::RtpPacketView view;
+        if (!gb28181::ParseRtpPacket(raw.data(), raw.size(), view) || view.payload_len == 0) {
+            continue;
+        }
+        const uint8_t b0 = view.payload[0];
+        const uint8_t nal_type = b0 & 0x1Fu;
+        if (nal_type >= 1 && nal_type <= 23) {
+            in_fua = false;
+            fua_acc.clear();
+            DepacketizedNalu n;
+            n.ts_90k = view.timestamp;
+            n.marker = view.marker;
+            n.data.assign(view.payload, view.payload + view.payload_len);
+            out.push_back(std::move(n));
+        } else if (nal_type == 28 && view.payload_len >= 2) {
+            const uint8_t fu_hdr = view.payload[1];
+            const bool start = (fu_hdr & 0x80u) != 0;
+            const bool end = (fu_hdr & 0x40u) != 0;
+            const uint8_t orig_hdr = static_cast<uint8_t>((b0 & 0xE0u) | (fu_hdr & 0x1Fu));
+            if (start) {
+                fua_acc.clear();
+                fua_acc.push_back(orig_hdr);
+                fua_acc.insert(fua_acc.end(), view.payload + 2, view.payload + view.payload_len);
+                in_fua = true;
+            } else if (in_fua) {
+                fua_acc.insert(fua_acc.end(), view.payload + 2, view.payload + view.payload_len);
+            }
+            if (end && in_fua) {
+                DepacketizedNalu n;
+                n.ts_90k = view.timestamp;
+                n.marker = view.marker;
+                n.data = std::move(fua_acc);
+                out.push_back(std::move(n));
+                in_fua = false;
+            }
+        }
+    }
+    return out;
+}
+
+void TestRtspTcpInterleavedPlayFuaRtcpAndErrors() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15150, 15170);
+    const size_t initial_ports = pool.FreeCount();
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 2000;
+    sm_cfg.idle_timeout_ms = 80;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    std::vector<uint8_t> kLargeIdr(3000u);
+    kLargeIdr[0] = 0x65;
+    for (size_t i = 1; i < kLargeIdr.size(); ++i) {
+        kLargeIdr[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    const std::vector<uint8_t> kP1 = {0x41, 0x9A, 0x11, 0x22, 0x33};
+    const std::vector<uint8_t> kP2 = {0x41, 0x9A, 0x44, 0x55, 0x66};
+    const std::vector<uint8_t> kP3 = {0x41, 0x9A, 0x77, 0x88, 0x99};
+
+    int client_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+    EXPECT_TRUE(client_fd >= 0);
+
+    const std::string base_uri =
+        "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+    SendAllTcp(client_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n");
+
+    bool sent_200 = false;
+    bool got_ack = false;
+    bool pushed_initial = false;
+    bool got_bye = false;
+    uint16_t gw_rtp_port = 0;
+    uint32_t gw_ssrc = 0;
+    uint16_t rtp_seq = 1;
+    std::string raw_buf;
+    bool eof = false;
+    ParsedRtspStream parsed;
+
+    int step = 0;
+    std::string session_id;
+    bool pushed_live_p = false;
+
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(cam_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+            if (msg.method == "INVITE" && !sent_200) {
+                gb28181::GbSdpInfo sdp;
+                if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                    gw_rtp_port = sdp.port;
+                    gw_ssrc = sdp.ssrc;
+                    const std::string ans = gb28181::BuildGbInviteSdp(
+                        "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                    SendUdpStr(cam_fd, sip.local_port(),
+                               gb28181::BuildSipResponse(
+                                   msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "cam3"));
+                    sent_200 = true;
+                }
+            } else if (msg.method == "ACK") {
+                got_ack = true;
+            } else if (msg.method == "BYE") {
+                got_bye = true;
+                SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+            }
+        }
+        if (got_ack && !pushed_initial) {
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                               MakeAnnexB({kSps, kPps, kLargeIdr}), true);
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                               MakeAnnexB({kP1}), false);
+            pushed_initial = true;
+        }
+        DrainTcp(client_fd, raw_buf, eof);
+        ConsumeRtspClientStream(raw_buf, parsed);
+
+        if (step == 0 && parsed.responses.size() >= 1) {
+            // 1) PLAY before SETUP -> 455; multicast SETUP -> 461; RECORD SETUP -> 461; PAUSE -> 501; valid SETUP -> 200
+            SendAllTcp(client_fd,
+                       "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 2\r\n\r\n"
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP;multicast\r\n\r\n"
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=\"RECORD\"\r\n\r\n"
+                       "PAUSE " + base_uri + "/ RTSP/1.0\r\nCSeq: 5\r\n\r\n"
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 6\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+            step = 1;
+        } else if (step == 1 && parsed.responses.size() >= 6) {
+            session_id = ExtractSessionId(parsed.responses[5]);
+            EXPECT_TRUE(!session_id.empty());
+            // Wrong Session -> 454, then valid PLAY -> 200
+            SendAllTcp(client_fd,
+                       "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 7\r\nSession: DEADBEEF\r\n\r\n"
+                       "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 8\r\nSession: " + session_id + "\r\n\r\n");
+            step = 2;
+        } else if (step == 2 && parsed.responses.size() >= 8) {
+            if (!pushed_live_p) {
+                // Push P2 (flushes P1) and P3 (flushes P2) so P1 + P2 arrive live
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1080, 1080,
+                                   MakeAnnexB({kP2}), false);
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1120, 1120,
+                                   MakeAnnexB({kP3}), false);
+                pushed_live_p = true;
+            }
+            // Wait until we receive SPS + PPS + 3 FU-A fragments + P1 + P2 (at least 7 RTP packets)
+            if (parsed.interleaved.size() >= 7) {
+                // Inject inbound '$' RTCP frame followed by GET_PARAMETER, then another '$' + TEARDOWN
+                std::string rtcp_and_cmds;
+                rtcp_and_cmds.push_back('$');
+                rtcp_and_cmds.push_back(static_cast<char>(1));
+                rtcp_and_cmds.push_back(0);
+                rtcp_and_cmds.push_back(8);
+                rtcp_and_cmds.append(8, '\x80');
+                rtcp_and_cmds += "GET_PARAMETER " + base_uri + "/ RTSP/1.0\r\nCSeq: 9\r\nSession: " +
+                                 session_id + "\r\n\r\n";
+                rtcp_and_cmds.push_back('$');
+                rtcp_and_cmds.push_back(static_cast<char>(1));
+                rtcp_and_cmds.push_back(0);
+                rtcp_and_cmds.push_back(4);
+                rtcp_and_cmds.append(4, '\x81');
+                rtcp_and_cmds += "TEARDOWN " + base_uri + "/ RTSP/1.0\r\nCSeq: 10\r\nSession: " +
+                                 session_id + "\r\n\r\n";
+                SendAllTcp(client_fd, rtcp_and_cmds);
+                step = 3;
+            }
+        } else if (step == 3 && parsed.responses.size() >= 10 && got_bye &&
+                   sm.ActiveStreamCount() == 0 && pool.FreeCount() == initial_ports) {
+            loop.Quit();
+        }
+    });
+    auto guard = loop.RunAfter(2500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_EQ(parsed.responses.size(), 10u);
+    if (parsed.responses.size() >= 10) {
+        EXPECT_TRUE(parsed.responses[0].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[1].find("RTSP/1.0 455 ") == 0);
+        EXPECT_TRUE(parsed.responses[2].find("RTSP/1.0 461 ") == 0);
+        EXPECT_TRUE(parsed.responses[3].find("RTSP/1.0 461 ") == 0);
+        EXPECT_TRUE(parsed.responses[4].find("RTSP/1.0 501 ") == 0);
+        EXPECT_TRUE(parsed.responses[5].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[5].find("interleaved=0-1") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[5].find("ssrc=") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[6].find("RTSP/1.0 454 ") == 0);
+        EXPECT_TRUE(parsed.responses[7].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[7].find("RTP-Info:") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[8].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[8].find("CSeq: 9\r\n") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[9].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[9].find("CSeq: 10\r\n") != std::string::npos);
+    }
+
+    std::vector<std::vector<uint8_t>> rtp_ch0;
+    for (const auto& item : parsed.interleaved) {
+        EXPECT_EQ(item.first, 0);
+        rtp_ch0.push_back(item.second);
+    }
+    const auto nalus = DepacketizeRfc6184(rtp_ch0);
+    EXPECT_TRUE(nalus.size() >= 5u);
+    if (nalus.size() >= 5u) {
+        EXPECT_TRUE(nalus[0].data == kSps && !nalus[0].marker);
+        EXPECT_TRUE(nalus[1].data == kPps && !nalus[1].marker);
+        EXPECT_TRUE(nalus[2].data == kLargeIdr && nalus[2].marker);
+        EXPECT_EQ(nalus[2].ts_90k, 90000u);
+        EXPECT_TRUE(nalus[3].data == kP1 && nalus[3].marker);
+        EXPECT_EQ(nalus[3].ts_90k, 93600u);
+        EXPECT_TRUE(nalus[4].data == kP2 && nalus[4].marker);
+        EXPECT_EQ(nalus[4].ts_90k, 97200u);
+    }
+
+    EXPECT_TRUE(got_bye);
+    EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+    EXPECT_EQ(pool.FreeCount(), initial_ports);
+
+    ::close(client_fd);
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestRtspTcpSlowClientIsolation() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15180, 15200);
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 2000;
+    sm_cfg.idle_timeout_ms = 500;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    rcfg.slow_client_max_bytes = 32u * 1024u;
+    rcfg.max_write_bytes_per_tick = 4096u;
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    const std::string base_uri =
+        "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+    const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    const std::vector<uint8_t> kIdr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+
+    int fast_fd = CreateNonBlockingTcpClient(rtsp.local_port(), 256 * 1024);
+    int slow_fd = CreateNonBlockingTcpClient(rtsp.local_port(), 4096);
+    EXPECT_TRUE(fast_fd >= 0);
+    EXPECT_TRUE(slow_fd >= 0);
+
+    SendAllTcp(fast_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+    SendAllTcp(slow_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+    bool sent_200 = false;
+    bool got_ack = false;
+    bool pushed_init = false;
+    uint16_t gw_rtp_port = 0;
+    uint32_t gw_ssrc = 0;
+    uint16_t rtp_seq = 1;
+
+    std::string fast_buf, slow_buf;
+    bool fast_eof = false, slow_eof = false;
+    ParsedRtspStream fast_parsed, slow_parsed;
+    int fast_stage = 0, slow_stage = 0;
+    int pushed_burst = 0;
+    int target_burst = 0;
+    constexpr int kMaxBurstFrames = 1200;
+
+    EXPECT_TRUE(loop.AddFd(fast_fd, EPOLLIN, [&](uint32_t) {
+        DrainTcp(fast_fd, fast_buf, fast_eof);
+        ConsumeRtspClientStream(fast_buf, fast_parsed);
+    }));
+
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(cam_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+            if (msg.method == "INVITE" && !sent_200) {
+                gb28181::GbSdpInfo sdp;
+                if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                    gw_rtp_port = sdp.port;
+                    gw_ssrc = sdp.ssrc;
+                    const std::string ans = gb28181::BuildGbInviteSdp(
+                        "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                    SendUdpStr(cam_fd, sip.local_port(),
+                               gb28181::BuildSipResponse(
+                                   msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "cam4"));
+                    sent_200 = true;
+                }
+            } else if (msg.method == "ACK") {
+                got_ack = true;
+            }
+        }
+        if (got_ack && !pushed_init) {
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                               MakeAnnexB({kSps, kPps, kIdr}), true);
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                               MakeAnnexB({{0x41, 0x9A, 0x01}}), false);
+            pushed_init = true;
+        }
+
+        DrainTcp(fast_fd, fast_buf, fast_eof);
+        ConsumeRtspClientStream(fast_buf, fast_parsed);
+
+        if (slow_stage < 3) {
+            DrainTcp(slow_fd, slow_buf, slow_eof);
+            ConsumeRtspClientStream(slow_buf, slow_parsed);
+        }
+
+        if (fast_stage == 0 && fast_parsed.responses.size() >= 1) {
+            SendAllTcp(fast_fd,
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+            fast_stage = 1;
+        } else if (fast_stage == 1 && fast_parsed.responses.size() >= 2) {
+            const std::string sid = ExtractSessionId(fast_parsed.responses[1]);
+            SendAllTcp(fast_fd, "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + sid + "\r\n\r\n");
+            fast_stage = 2;
+        } else if (fast_stage == 2 && fast_parsed.responses.size() >= 3) {
+            fast_stage = 3;
+        }
+
+        if (slow_stage == 0 && slow_parsed.responses.size() >= 1) {
+            SendAllTcp(slow_fd,
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+            slow_stage = 1;
+        } else if (slow_stage == 1 && slow_parsed.responses.size() >= 2) {
+            const std::string sid = ExtractSessionId(slow_parsed.responses[1]);
+            SendAllTcp(slow_fd, "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + sid + "\r\n\r\n");
+            slow_stage = 2;
+        } else if (slow_stage == 2 && slow_parsed.responses.size() >= 3) {
+            slow_stage = 3; // Stop reading from slow_fd from now on!
+        }
+
+        if (target_burst == 0 && rtsp.slow_client_disconnects() >= 1u) {
+            target_burst = std::min(kMaxBurstFrames, pushed_burst + 6);
+        }
+        const int limit = (target_burst > 0) ? target_burst : kMaxBurstFrames;
+
+        if (fast_stage == 3 && slow_stage == 3 && pushed_burst < limit) {
+            std::vector<uint8_t> big_p(6000u, static_cast<uint8_t>(0x30 + (pushed_burst & 0x3F)));
+            big_p[0] = 0x41;
+            big_p[1] = 0x9A;
+            const int64_t ts = 1080 + static_cast<int64_t>(pushed_burst) * 40;
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ts, ts,
+                               MakeAnnexB({big_p}), false);
+            ++pushed_burst;
+        }
+
+        if (target_burst > 0 && pushed_burst == target_burst) {
+            std::vector<std::vector<uint8_t>> fast_pkts;
+            for (const auto& item : fast_parsed.interleaved) fast_pkts.push_back(item.second);
+            const auto nalus = DepacketizeRfc6184(fast_pkts);
+            // Expect SPS + PPS + IDR + init P + (target_burst - 1) flushed burst P frames
+            if (nalus.size() >= static_cast<size_t>(3 + target_burst)) {
+                loop.Quit();
+            }
+        }
+    });
+    auto guard = loop.RunAfter(4000, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+    loop.DelFd(fast_fd);
+
+    EXPECT_EQ(rtsp.slow_client_disconnects(), 1u);
+    EXPECT_EQ(rtsp.active_connection_count(), 1u);
+    EXPECT_TRUE(target_burst > 0);
+    EXPECT_TRUE(!fast_eof);
+
+    std::vector<std::vector<uint8_t>> fast_pkts;
+    for (const auto& item : fast_parsed.interleaved) fast_pkts.push_back(item.second);
+    const auto nalus = DepacketizeRfc6184(fast_pkts);
+    EXPECT_TRUE(nalus.size() >= static_cast<size_t>(3 + target_burst));
+
+    ::close(fast_fd);
+    ::close(slow_fd);
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+void TestRtspUdpUnicastKeepaliveAndTimeout() {
+    gb28181::EventLoop loop;
+    gb28181::PortPool pool(15210, 15230);
+    const size_t initial_ports = pool.FreeCount();
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.public_ip = "127.0.0.1";
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::StreamManagerConfig sm_cfg;
+    sm_cfg.invite_timeout_ms = 2000;
+    sm_cfg.idle_timeout_ms = 80;
+    gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+    uint16_t cam_port = 0;
+    int cam_fd = CreateUdpSocket(cam_port);
+    EXPECT_TRUE(cam_fd >= 0);
+    RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+    gb28181::RtspServerConfig rcfg;
+    rcfg.bind_ip = "127.0.0.1";
+    rcfg.bind_port = 0;
+    rcfg.public_ip = "127.0.0.1";
+    rcfg.udp_session_timeout_ms = 220;
+    gb28181::RtspServer rtsp(loop, sm, rcfg);
+    EXPECT_TRUE(rtsp.Start());
+
+    uint16_t client_udp_port = 0;
+    int client_udp_fd = CreateUdpSocket(client_udp_port);
+    EXPECT_TRUE(client_udp_fd >= 0);
+
+    int client_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+    EXPECT_TRUE(client_fd >= 0);
+    const std::string base_uri =
+        "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+    SendAllTcp(client_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+    const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    const std::vector<uint8_t> kIdr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+    const std::vector<uint8_t> kPKeep = {0x41, 0x9A, 0xAA, 0xBB};
+
+    bool sent_200 = false;
+    bool got_ack = false;
+    bool pushed_init = false;
+    bool got_bye = false;
+    uint16_t gw_rtp_port = 0;
+    uint32_t gw_ssrc = 0;
+    uint16_t rtp_seq = 1;
+
+    std::string raw_buf;
+    bool eof = false;
+    ParsedRtspStream parsed;
+    std::vector<std::vector<uint8_t>> udp_rtp_pkts;
+    int step = 0;
+    std::string session_id;
+    uint64_t play_ms = 0;
+    bool sent_keepalive = false;
+    bool pushed_after_keepalive = false;
+    size_t pkts_before_keepalive = 0;
+
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(cam_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+            if (msg.method == "INVITE" && !sent_200) {
+                gb28181::GbSdpInfo sdp;
+                if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                    gw_rtp_port = sdp.port;
+                    gw_ssrc = sdp.ssrc;
+                    const std::string ans = gb28181::BuildGbInviteSdp(
+                        "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                    SendUdpStr(cam_fd, sip.local_port(),
+                               gb28181::BuildSipResponse(
+                                   msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "cam5"));
+                    sent_200 = true;
+                }
+            } else if (msg.method == "ACK") {
+                got_ack = true;
+            } else if (msg.method == "BYE") {
+                got_bye = true;
+                SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+            }
+        }
+        if (got_ack && !pushed_init) {
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                               MakeAnnexB({kSps, kPps, kIdr}), true);
+            SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                               MakeAnnexB({{0x41, 0x9A, 0x01}}), false);
+            pushed_init = true;
+        }
+
+        // Drain UDP RTP packets on client_udp_fd
+        uint8_t ubuf[2048];
+        for (;;) {
+            ssize_t n = ::recvfrom(client_udp_fd, ubuf, sizeof(ubuf), 0, nullptr, nullptr);
+            if (n <= 0) break;
+            udp_rtp_pkts.emplace_back(ubuf, ubuf + n);
+        }
+
+        DrainTcp(client_fd, raw_buf, eof);
+        ConsumeRtspClientStream(raw_buf, parsed);
+
+        if (step == 0 && parsed.responses.size() >= 1) {
+            SendAllTcp(client_fd,
+                       "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\n"
+                       "Transport: RTP/AVP;unicast;client_port=" +
+                           std::to_string(client_udp_port) + "-" + std::to_string(client_udp_port + 1) +
+                           "\r\n\r\n");
+            step = 1;
+        } else if (step == 1 && parsed.responses.size() >= 2) {
+            session_id = ExtractSessionId(parsed.responses[1]);
+            SendAllTcp(client_fd,
+                       "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + session_id + "\r\n\r\n");
+            step = 2;
+        } else if (step == 2 && parsed.responses.size() >= 3) {
+            play_ms = gb28181::EventLoop::NowMs();
+            step = 3;
+        } else if (step == 3) {
+            const uint64_t elapsed = gb28181::EventLoop::NowMs() - play_ms;
+            if (!sent_keepalive && elapsed >= 120u) {
+                pkts_before_keepalive = udp_rtp_pkts.size();
+                SendAllTcp(client_fd,
+                           "GET_PARAMETER " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " +
+                               session_id + "\r\n\r\n");
+                sent_keepalive = true;
+            }
+            if (sent_keepalive && !pushed_after_keepalive && elapsed >= 250u) {
+                // Past initial 220ms timeout -> keepalive kept session alive! Push another frame.
+                EXPECT_EQ(rtsp.udp_timeout_disconnects(), 0u);
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1080, 1080,
+                                   MakeAnnexB({kPKeep}), false);
+                SendPsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1120, 1120,
+                                   MakeAnnexB({{0x41, 0x9A, 0xCC}}), false);
+                pushed_after_keepalive = true;
+            }
+            if (pushed_after_keepalive && got_bye && sm.ActiveStreamCount() == 0 &&
+                pool.FreeCount() == initial_ports) {
+                loop.Quit();
+            }
+        }
+    });
+    auto guard = loop.RunAfter(2500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_TRUE(parsed.responses.size() >= 4u);
+    if (parsed.responses.size() >= 4u) {
+        EXPECT_TRUE(parsed.responses[1].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[1].find("server_port=") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[1].find(";timeout=") != std::string::npos);
+        EXPECT_TRUE(parsed.responses[2].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[3].find("RTSP/1.0 200 OK\r\n") == 0);
+        EXPECT_TRUE(parsed.responses[3].find("CSeq: 4\r\n") != std::string::npos);
+    }
+
+    EXPECT_TRUE(pkts_before_keepalive >= 3u);
+    EXPECT_TRUE(udp_rtp_pkts.size() > pkts_before_keepalive);
+    const auto nalus = DepacketizeRfc6184(udp_rtp_pkts);
+    bool saw_keep_p = false;
+    for (const auto& n : nalus) {
+        if (n.data == kPKeep) saw_keep_p = true;
+    }
+    EXPECT_TRUE(saw_keep_p);
+
+    EXPECT_EQ(rtsp.udp_timeout_disconnects(), 1u);
+    EXPECT_TRUE(got_bye);
+    EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+    EXPECT_EQ(pool.FreeCount(), initial_ports);
+
+    ::close(client_udp_fd);
+    ::close(client_fd);
+    ::close(cam_fd);
+    rtsp.Stop();
+    sip.Stop();
+}
+
+uint16_t PickFreeTcpPort() {
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    socklen_t len = sizeof(addr);
+    uint16_t port = 0;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+        port = ntohs(addr.sin_port);
+    }
+    ::close(fd);
+    return port;
+}
+
+void TestGatewayAppRtspDisableAndPortConflictFailFast() {
+    gb28181::EventLoop loop;
+
+    // 1) rtsp_port = 0 disables RTSP server cleanly
+    {
+        gb28181::GatewayConfig cfg;
+        cfg.sip_ip = "127.0.0.1";
+        cfg.sip_port = 0;
+        cfg.http_port = 0;
+        cfg.rtsp_port = 0;
+        cfg.public_ip = "127.0.0.1";
+        cfg.password = "";
+        cfg.rtp_port_min = 15240;
+        cfg.rtp_port_max = 15250;
+        gb28181::GatewayApp app(loop, cfg);
+        std::string err;
+        EXPECT_TRUE(app.Start(&err));
+        EXPECT_TRUE(app.sip_port() > 0);
+        EXPECT_TRUE(app.http_port() > 0);
+        EXPECT_EQ(app.rtsp_port(), 0);
+        app.Stop();
+    }
+
+    // 2) Occupied rtsp_port triggers fail-fast and rolls back already-started SIP/HTTP servers
+    {
+        int busy_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        EXPECT_TRUE(busy_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(0);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        EXPECT_EQ(::bind(busy_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(::listen(busy_fd, 4), 0);
+        socklen_t len = sizeof(addr);
+        EXPECT_EQ(::getsockname(busy_fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+        const uint16_t busy_port = ntohs(addr.sin_port);
+
+        gb28181::GatewayConfig cfg;
+        cfg.sip_ip = "127.0.0.1";
+        cfg.sip_port = 0;
+        cfg.http_port = 0;
+        cfg.rtsp_port = busy_port;
+        cfg.public_ip = "127.0.0.1";
+        cfg.password = "";
+        cfg.rtp_port_min = 15240;
+        cfg.rtp_port_max = 15250;
+        gb28181::GatewayApp app(loop, cfg);
+        std::string err;
+        EXPECT_TRUE(!app.Start(&err));
+        EXPECT_TRUE(!err.empty());
+        EXPECT_EQ(app.sip_port(), 0);
+        EXPECT_EQ(app.http_port(), 0);
+        EXPECT_EQ(app.rtsp_port(), 0);
+        ::close(busy_fd);
+    }
+
+    // 3) Valid non-zero rtsp_port starts and stops cleanly
+    {
+        const uint16_t free_port = PickFreeTcpPort();
+        EXPECT_TRUE(free_port > 0);
+        gb28181::GatewayConfig cfg;
+        cfg.sip_ip = "127.0.0.1";
+        cfg.sip_port = 0;
+        cfg.http_port = 0;
+        cfg.rtsp_port = free_port;
+        cfg.public_ip = "127.0.0.1";
+        cfg.password = "";
+        cfg.rtp_port_min = 15240;
+        cfg.rtp_port_max = 15250;
+        gb28181::GatewayApp app(loop, cfg);
+        std::string err;
+        EXPECT_TRUE(app.Start(&err));
+        EXPECT_EQ(app.rtsp_port(), free_port);
+        app.Stop();
+        EXPECT_EQ(app.rtsp_port(), 0);
+    }
+}
+
+void TestMultiProtocolConcurrentShareSingleInviteAndTeardown() {
+    gb28181::EventLoop loop;
+    const uint16_t rtsp_port = PickFreeTcpPort();
+    EXPECT_TRUE(rtsp_port > 0);
+
+    gb28181::GatewayConfig cfg;
+    cfg.sip_ip = "127.0.0.1";
+    cfg.sip_port = 0;
+    cfg.http_port = 0;
+    cfg.rtsp_port = rtsp_port;
+    cfg.rtsp_udp_session_timeout_ms = 5000;
+    cfg.public_ip = "127.0.0.1";
+    cfg.password = "";
+    cfg.rtp_port_min = 15260;
+    cfg.rtp_port_max = 15280;
+    cfg.invite_timeout_ms = 2000;
+    cfg.upstream_timeout_ms = 3000;
+    cfg.idle_timeout_ms = 100;
+
+    gb28181::GatewayApp app(loop, cfg);
+    std::string err;
+    EXPECT_TRUE(app.Start(&err));
+    const size_t initial_ports = app.available_rtp_ports();
+
+    constexpr const char* kNvr = "34020000001180000001";
+    constexpr const char* kCh1 = "34020000001320000101";
+
+    uint16_t nvr_port = 0;
+    int nvr_fd = CreateUdpSocket(nvr_port);
+    EXPECT_TRUE(nvr_fd >= 0);
+
+    // Register NVR and answer Catalog query with kCh1 ON
+    EXPECT_TRUE(SendUdpStr(nvr_fd, app.sip_port(), MakeRegisterRequest(kNvr, nvr_port, app.sip_port())));
+    bool nvr_registered = false;
+    bool nvr_catalog_acked = false;
+    auto reg_tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(nvr_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg)) continue;
+            if (!msg.is_request && msg.status_code == 200) {
+                const auto cseq_h = msg.GetHeader("cseq");
+                if (cseq_h.has_value() && cseq_h->find("REGISTER") != std::string_view::npos) {
+                    nvr_registered = true;
+                } else if (cseq_h.has_value() && cseq_h->find("MESSAGE") != std::string_view::npos) {
+                    nvr_catalog_acked = true;
+                }
+            } else if (msg.is_request && msg.method == "MESSAGE") {
+                SendUdpStr(nvr_fd, app.sip_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+                auto sn_pos = msg.body.find("<SN>");
+                auto sn_end = msg.body.find("</SN>");
+                uint32_t sn = 1;
+                if (sn_pos != std::string::npos && sn_end != std::string::npos && sn_end > sn_pos + 4) {
+                    sn = static_cast<uint32_t>(std::stoul(msg.body.substr(sn_pos + 4, sn_end - sn_pos - 4)));
+                }
+                const std::string xml =
+                    "<?xml version=\"1.0\" encoding=\"GB2312\"?>\r\n"
+                    "<Response><CmdType>Catalog</CmdType><SN>" + std::to_string(sn) + "</SN>"
+                    "<DeviceID>" + std::string(kNvr) + "</DeviceID>"
+                    "<SumNum>1</SumNum><DeviceList Num=\"1\">"
+                    "<Item><DeviceID>" + std::string(kCh1) + "</DeviceID><Name>Cam1</Name><Status>ON</Status></Item>"
+                    "</DeviceList></Response>";
+                SendUdpStr(nvr_fd, app.sip_port(), MakeCatalogNotify(kNvr, nvr_port, app.sip_port(), sn, xml));
+            }
+        }
+        if (nvr_registered && nvr_catalog_acked) loop.Quit();
+    });
+    auto reg_guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(reg_tid);
+    loop.CancelTimer(reg_guard);
+    EXPECT_TRUE(nvr_registered && nvr_catalog_acked);
+
+    // Connect 3 concurrent viewers on kCh1: HTTP-FLV + RTSP(TCP) + RTSP(UDP)
+    int flv_fd = CreateNonBlockingTcpClient(app.http_port());
+    int tcp_fd = CreateNonBlockingTcpClient(app.rtsp_port());
+    int udp_ctrl_fd = CreateNonBlockingTcpClient(app.rtsp_port());
+    uint16_t udp_client_port = 0;
+    int udp_media_fd = CreateUdpSocket(udp_client_port);
+    EXPECT_TRUE(flv_fd >= 0 && tcp_fd >= 0 && udp_ctrl_fd >= 0 && udp_media_fd >= 0);
+
+    const std::string rtsp_uri =
+        "rtsp://127.0.0.1:" + std::to_string(app.rtsp_port()) + "/live/" + kCh1;
+    SendAllTcp(flv_fd, std::string("GET /live/") + kCh1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    SendAllTcp(tcp_fd, "DESCRIBE " + rtsp_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+    SendAllTcp(udp_ctrl_fd, "DESCRIBE " + rtsp_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+    const std::vector<uint8_t> kSps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> kPps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    const std::vector<uint8_t> kIdr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+    const std::vector<uint8_t> kPAfterFlv = {0x41, 0x9A, 0xD1, 0xD2};
+    const std::vector<uint8_t> kPAfterTcp = {0x41, 0x9A, 0xE1, 0xE2};
+
+    int invite_count = 0;
+    int bye_count = 0;
+    bool got_ack = false;
+    bool pushed_init = false;
+    uint16_t gw_rtp_port = 0;
+    uint32_t gw_ssrc = 0;
+    uint16_t rtp_seq = 1;
+
+    std::string flv_raw, tcp_raw, udp_ctrl_raw, api_raw;
+    bool flv_eof = false, tcp_eof = false, udp_ctrl_eof = false, api_eof = false;
+    ParsedRtspStream tcp_parsed, udp_parsed;
+    std::vector<std::vector<uint8_t>> udp_pkts;
+    int tcp_stage = 0, udp_stage = 0;
+    std::string tcp_sid, udp_sid;
+
+    int api_fd = -1;
+    int phase = 0; // 0: all 3 playing, 1: flv closed wait >idle, 2: tcp torn down wait >idle, 3: udp torn down -> BYE
+    uint64_t phase_ts = 0;
+    bool bye_before_all_left = false;
+    bool checked_api = false;
+
+    auto tid = loop.RunEvery(5, [&]() {
+        std::string pkt;
+        while (RecvUdpStr(nvr_fd, pkt)) {
+            gb28181::SipMessage msg;
+            if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+            if (msg.method == "INVITE") {
+                ++invite_count;
+                if (invite_count == 1) {
+                    gb28181::GbSdpInfo sdp;
+                    if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                        gw_rtp_port = sdp.port;
+                        gw_ssrc = sdp.ssrc;
+                        const std::string ans = gb28181::BuildGbInviteSdp(
+                            "34020000002000000001", kCh1, "127.0.0.1", nvr_port, gw_ssrc);
+                        SendUdpStr(nvr_fd, app.sip_port(),
+                                   gb28181::BuildSipResponse(
+                                       msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "nvr1"));
+                    }
+                }
+            } else if (msg.method == "ACK") {
+                got_ack = true;
+            } else if (msg.method == "BYE") {
+                ++bye_count;
+                if (phase < 3) bye_before_all_left = true;
+                SendUdpStr(nvr_fd, app.sip_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+            }
+        }
+        if (got_ack && !pushed_init) {
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                               MakeAnnexB({kSps, kPps, kIdr}), true);
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                               MakeAnnexB({{0x41, 0x9A, 0x01}}), false);
+            pushed_init = true;
+        }
+
+        if (flv_fd >= 0) DrainTcp(flv_fd, flv_raw, flv_eof);
+        if (tcp_fd >= 0) {
+            DrainTcp(tcp_fd, tcp_raw, tcp_eof);
+            ConsumeRtspClientStream(tcp_raw, tcp_parsed);
+        }
+        if (udp_ctrl_fd >= 0) {
+            DrainTcp(udp_ctrl_fd, udp_ctrl_raw, udp_ctrl_eof);
+            ConsumeRtspClientStream(udp_ctrl_raw, udp_parsed);
+        }
+        uint8_t ubuf[2048];
+        for (;;) {
+            ssize_t n = ::recvfrom(udp_media_fd, ubuf, sizeof(ubuf), 0, nullptr, nullptr);
+            if (n <= 0) break;
+            udp_pkts.emplace_back(ubuf, ubuf + n);
+        }
+        if (api_fd >= 0) DrainTcp(api_fd, api_raw, api_eof);
+
+        if (tcp_stage == 0 && tcp_parsed.responses.size() >= 1) {
+            SendAllTcp(tcp_fd,
+                       "SETUP " + rtsp_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+            tcp_stage = 1;
+        } else if (tcp_stage == 1 && tcp_parsed.responses.size() >= 2) {
+            tcp_sid = ExtractSessionId(tcp_parsed.responses[1]);
+            SendAllTcp(tcp_fd, "PLAY " + rtsp_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + tcp_sid + "\r\n\r\n");
+            tcp_stage = 2;
+        } else if (tcp_stage == 2 && tcp_parsed.responses.size() >= 3) {
+            tcp_stage = 3;
+        }
+
+        if (udp_stage == 0 && udp_parsed.responses.size() >= 1) {
+            SendAllTcp(udp_ctrl_fd,
+                       "SETUP " + rtsp_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP;unicast;client_port=" +
+                           std::to_string(udp_client_port) + "-" + std::to_string(udp_client_port + 1) + "\r\n\r\n");
+            udp_stage = 1;
+        } else if (udp_stage == 1 && udp_parsed.responses.size() >= 2) {
+            udp_sid = ExtractSessionId(udp_parsed.responses[1]);
+            SendAllTcp(udp_ctrl_fd, "PLAY " + rtsp_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + udp_sid + "\r\n\r\n");
+            udp_stage = 2;
+        } else if (udp_stage == 2 && udp_parsed.responses.size() >= 3) {
+            udp_stage = 3;
+        }
+
+        if (phase == 0 && tcp_stage == 3 && udp_stage == 3 &&
+            flv_raw.find("FLV\x01") != std::string::npos &&
+            tcp_parsed.interleaved.size() >= 3u && udp_pkts.size() >= 3u) {
+            if (!checked_api) {
+                checked_api = true;
+                api_fd = CreateNonBlockingTcpClient(app.http_port());
+                SendAllTcp(api_fd, "GET /api/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            }
+            if (api_eof && !api_raw.empty()) {
+                ::close(api_fd);
+                api_fd = -1;
+                EXPECT_EQ(app.available_rtp_ports(), initial_ports - 1u);
+                // Close HTTP-FLV first; 2 RTSP sinks remain -> must NOT BYE
+                ::close(flv_fd);
+                flv_fd = -1;
+                phase = 1;
+                phase_ts = gb28181::EventLoop::NowMs();
+            }
+        } else if (phase == 1 && gb28181::EventLoop::NowMs() - phase_ts >= 130u) {
+            // Push frame after FLV closed (> idle_timeout_ms=100) and verify RTSP TCP + UDP still alive
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1200, 1200,
+                               MakeAnnexB({kPAfterFlv}), false);
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1240, 1240,
+                               MakeAnnexB({{0x41, 0x9A, 0x02}}), false);
+            SendAllTcp(tcp_fd,
+                       "TEARDOWN " + rtsp_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + tcp_sid + "\r\n\r\n");
+            phase = 2;
+            phase_ts = gb28181::EventLoop::NowMs();
+        } else if (phase == 2 && gb28181::EventLoop::NowMs() - phase_ts >= 130u) {
+            // Push frame after RTSP TCP closed (> idle_timeout_ms=100) and verify RTSP UDP still alive
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1400, 1400,
+                               MakeAnnexB({kPAfterTcp}), false);
+            SendPsFrameOverRtp(nvr_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1440, 1440,
+                               MakeAnnexB({{0x41, 0x9A, 0x03}}), false);
+            phase = 3;
+            phase_ts = gb28181::EventLoop::NowMs();
+        } else if (phase == 3 && gb28181::EventLoop::NowMs() - phase_ts >= 30u) {
+            // Tear down final RTSP UDP viewer -> stream enters IdleWait -> BYE + port 100% reclaimed
+            SendAllTcp(udp_ctrl_fd,
+                       "TEARDOWN " + rtsp_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + udp_sid + "\r\n\r\n");
+            phase = 4;
+        } else if (phase == 4 && bye_count >= 1 && app.active_stream_count() == 0 &&
+                   app.available_rtp_ports() == initial_ports) {
+            loop.Quit();
+        }
+    });
+    auto guard = loop.RunAfter(3000, [&]() { loop.Quit(); });
+    loop.Run();
+    loop.CancelTimer(tid);
+    loop.CancelTimer(guard);
+
+    EXPECT_EQ(invite_count, 1);
+    EXPECT_TRUE(!bye_before_all_left);
+    EXPECT_EQ(bye_count, 1);
+    EXPECT_EQ(app.active_stream_count(), 0u);
+    EXPECT_EQ(app.available_rtp_ports(), initial_ports);
+    EXPECT_TRUE(api_raw.find("\"sinks\":3") != std::string::npos);
+    EXPECT_TRUE(api_raw.find(std::string("\"channel_id\":\"") + kCh1 + "\"") != std::string::npos);
+    EXPECT_TRUE(flv_raw.find("HTTP/1.1 200 OK\r\n") == 0);
+    EXPECT_TRUE(flv_raw.find("FLV\x01") != std::string::npos);
+
+    std::vector<std::vector<uint8_t>> tcp_pkts;
+    for (const auto& item : tcp_parsed.interleaved) tcp_pkts.push_back(item.second);
+    const auto tcp_nalus = DepacketizeRfc6184(tcp_pkts);
+    const auto udp_nalus = DepacketizeRfc6184(udp_pkts);
+    bool tcp_saw_idr = false, tcp_saw_after_flv = false;
+    for (const auto& n : tcp_nalus) {
+        if (n.data == kIdr) tcp_saw_idr = true;
+        if (n.data == kPAfterFlv) tcp_saw_after_flv = true;
+    }
+    bool udp_saw_idr = false, udp_saw_after_flv = false, udp_saw_after_tcp = false;
+    for (const auto& n : udp_nalus) {
+        if (n.data == kIdr) udp_saw_idr = true;
+        if (n.data == kPAfterFlv) udp_saw_after_flv = true;
+        if (n.data == kPAfterTcp) udp_saw_after_tcp = true;
+    }
+    EXPECT_TRUE(tcp_saw_idr && tcp_saw_after_flv);
+    EXPECT_TRUE(udp_saw_idr && udp_saw_after_flv && udp_saw_after_tcp);
+
+    if (api_fd >= 0) ::close(api_fd);
+    if (flv_fd >= 0) ::close(flv_fd);
+    if (tcp_fd >= 0) ::close(tcp_fd);
+    if (udp_ctrl_fd >= 0) ::close(udp_ctrl_fd);
+    ::close(udp_media_fd);
+
+    // Verify abrupt app.Stop() while HTTP-FLV + RTSP clients are active tears down in order with 0 leaks.
+    {
+        int s_flv = CreateNonBlockingTcpClient(app.http_port());
+        int s_rtsp = CreateNonBlockingTcpClient(app.rtsp_port());
+        EXPECT_TRUE(s_flv >= 0 && s_rtsp >= 0);
+        SendAllTcp(s_flv, std::string("GET /live/") + kCh1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        SendAllTcp(s_rtsp, "DESCRIBE " + rtsp_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        auto wait_tid = loop.RunEvery(5, [&]() {
+            if (app.active_stream_count() == 1u) loop.Quit();
+        });
+        auto wait_guard = loop.RunAfter(500, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(wait_tid);
+        loop.CancelTimer(wait_guard);
+        EXPECT_EQ(app.active_stream_count(), 1u);
+        app.Stop();
+        EXPECT_EQ(app.active_stream_count(), 0u);
+        EXPECT_EQ(app.http_port(), 0);
+        EXPECT_EQ(app.rtsp_port(), 0);
+        EXPECT_EQ(app.sip_port(), 0);
+        ::close(s_flv);
+        ::close(s_rtsp);
+    }
+
+    ::close(nvr_fd);
+}
+
+} // namespace
+
+int main() {
+    TestConfigRtspFields();
+    TestRtspLifecycleAndOptions();
+    TestDescribeOfflineAndOffChannel404();
+    TestDescribeColdStartPendingAndSdp();
+    TestDescribeColdStartTimeout504();
+    TestDescribeAbandonedDisconnectAndIdleTimeout();
+    TestRtspTcpInterleavedPlayFuaRtcpAndErrors();
+    TestRtspTcpSlowClientIsolation();
+    TestRtspUdpUnicastKeepaliveAndTimeout();
+    TestGatewayAppRtspDisableAndPortConflictFailFast();
+    TestMultiProtocolConcurrentShareSingleInviteAndTeardown();
+
+    if (g_failures == 0) {
+        std::printf("test_rtsp_server: ALL PASSED\n");
+        return 0;
+    }
+    std::fprintf(stderr, "test_rtsp_server: %d FAILURE(S)\n", g_failures);
+    return 1;
+}

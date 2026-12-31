@@ -822,6 +822,7 @@ void TestGatewayAppDefaultTcpPassiveSilenceFinAndUdpOverride() {
     cfg.public_ip = "127.0.0.1";
     cfg.password = "";
     cfg.http_port = 0;
+    cfg.rtsp_port = 0;
     cfg.rtp_port_min = 15400;
     cfg.rtp_port_max = 15420;
     cfg.rtp_transport = gb28181::RtpTransportMode::TcpPassive;

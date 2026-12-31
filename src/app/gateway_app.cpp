@@ -113,13 +113,33 @@ bool GatewayApp::Start(std::string* err) {
         return false;
     }
 
+    if (config_.rtsp_port > 0) {
+        RtspServerConfig rtsp_cfg;
+        rtsp_cfg.bind_ip = config_.sip_ip;
+        rtsp_cfg.bind_port = config_.rtsp_port;
+        rtsp_cfg.public_ip = config_.public_ip;
+        rtsp_cfg.slow_client_max_bytes = config_.slow_client_max_bytes;
+        rtsp_cfg.udp_session_timeout_ms = config_.rtsp_udp_session_timeout_ms;
+
+        rtsp_server_ = std::make_unique<RtspServer>(loop_, *stream_manager_, rtsp_cfg);
+        if (!rtsp_server_->Start()) {
+            if (err) {
+                *err = "failed to bind RTSP TCP " + rtsp_cfg.bind_ip + ":" +
+                       std::to_string(config_.rtsp_port);
+            }
+            Stop();
+            return false;
+        }
+    }
+
     started_ = true;
     std::fprintf(stderr,
-                 "level=info event=gateway_started sip_ip=%s sip_port=%u http_port=%u "
+                 "level=info event=gateway_started sip_ip=%s sip_port=%u http_port=%u rtsp_port=%u "
                  "rtp_transport=%s rtp_port_min=%u rtp_port_max=%u rtp_ports=%zu\n",
                  config_.sip_ip.c_str(),
                  static_cast<unsigned>(sip_server_->local_port()),
                  static_cast<unsigned>(http_server_->local_port()),
+                 static_cast<unsigned>(rtsp_server_ ? rtsp_server_->local_port() : 0),
                  RtpTransportModeName(config_.rtp_transport),
                  static_cast<unsigned>(config_.rtp_port_min),
                  static_cast<unsigned>(config_.rtp_port_max),
@@ -132,6 +152,10 @@ void GatewayApp::Stop() {
     if (http_server_) {
         http_server_->Stop();
         http_server_.reset();
+    }
+    if (rtsp_server_) {
+        rtsp_server_->Stop();
+        rtsp_server_.reset();
     }
     if (stream_manager_) {
         stream_manager_.reset();
@@ -154,6 +178,10 @@ uint16_t GatewayApp::sip_port() const {
 
 uint16_t GatewayApp::http_port() const {
     return http_server_ ? http_server_->local_port() : 0;
+}
+
+uint16_t GatewayApp::rtsp_port() const {
+    return rtsp_server_ ? rtsp_server_->local_port() : 0;
 }
 
 size_t GatewayApp::available_rtp_ports() const {
