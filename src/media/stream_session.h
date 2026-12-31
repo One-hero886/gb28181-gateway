@@ -4,7 +4,7 @@
 #include "media/media_source.h"
 #include "reactor/event_loop.h"
 #include "rtp/port_pool.h"
-#include "rtp/rtp_udp_receiver.h"
+#include "rtp/rtp_receiver.h"
 #include "sip/sip_server.h"
 
 #include <cstddef>
@@ -33,11 +33,14 @@ struct StreamSessionConfig {
     uint64_t rtp_reorder_timeout_ms{40};
     int rtp_recv_buf_bytes{4 * 1024 * 1024};
     size_t max_gop_bytes{MediaSource::kDefaultMaxGopBytes};
+    RtpTransportMode default_transport{RtpTransportMode::Udp};
+    size_t tcp_max_frames_per_tick{256};
 };
 
 struct StreamStatsSnapshot {
     std::string device_id;
     std::string state;
+    std::string transport{"udp"};
     uint16_t rtp_port{0};
     uint32_t ssrc{0};
     size_t sinks{0};
@@ -62,7 +65,9 @@ public:
                   uint16_t rtp_port,
                   uint32_t ssrc,
                   StreamSessionConfig config,
-                  CloseRequestCallback on_close_request);
+                  CloseRequestCallback on_close_request,
+                  RtpTransportMode transport_mode = RtpTransportMode::Udp,
+                  std::string expected_peer_ip = "");
     ~StreamSession();
 
     StreamSession(const StreamSession&) = delete;
@@ -70,7 +75,7 @@ public:
     StreamSession(StreamSession&&) = delete;
     StreamSession& operator=(StreamSession&&) = delete;
 
-    // Starts UDP receiver, sends INVITE, and arms invite_timeout_ms timer.
+    // Starts UDP or TCP Passive receiver, sends INVITE, and arms invite_timeout_ms timer.
     bool Start();
 
     void AddSink(MediaSink* sink);
@@ -78,7 +83,7 @@ public:
 
     void OnInviteOk(const SipDialog& dialog);
 
-    // Idempotent atomic teardown: cancels timers, stops UDP fd, optional BYE, releases port once, notifies sinks.
+    // Idempotent atomic teardown: cancels timers, stops receiver fd, optional BYE, releases port once, notifies sinks.
     void Close(int error_status, const char* reason, bool send_bye);
 
     StreamState state() const { return state_; }
@@ -90,7 +95,7 @@ public:
     StreamStatsSnapshot Stats() const;
 
 private:
-    void OnRtpOrdered(uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len);
+    void OnRtpPayload(uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len);
     void OnPsVideoFrame(const PsVideoFrame& frame);
     void OnMediaReady();
     void CancelAllTimers();
@@ -106,9 +111,11 @@ private:
     uint32_t ssrc_{0};
     StreamSessionConfig config_;
     CloseRequestCallback on_close_request_;
+    RtpTransportMode transport_mode_{RtpTransportMode::Udp};
+    std::string expected_peer_ip_;
 
     StreamState state_{StreamState::Init};
-    std::unique_ptr<RtpUdpReceiver> rtp_receiver_;
+    std::unique_ptr<IRtpReceiver> rtp_receiver_;
     PsDemuxer ps_demuxer_;
     MediaSource media_source_;
 

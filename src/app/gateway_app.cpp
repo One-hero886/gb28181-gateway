@@ -92,6 +92,7 @@ bool GatewayApp::Start(std::string* err) {
     sm_cfg.idle_timeout_ms = config_.idle_timeout_ms;
     sm_cfg.rtp_reorder_window = config_.rtp_reorder_window;
     sm_cfg.rtp_reorder_timeout_ms = config_.rtp_reorder_timeout_ms;
+    sm_cfg.default_transport = config_.rtp_transport;
 
     stream_manager_ = std::make_unique<StreamManager>(loop_, *sip_server_, *port_pool_, sm_cfg);
 
@@ -114,10 +115,11 @@ bool GatewayApp::Start(std::string* err) {
     started_ = true;
     std::fprintf(stderr,
                  "level=info event=gateway_started sip_ip=%s sip_port=%u http_port=%u "
-                 "rtp_port_min=%u rtp_port_max=%u rtp_ports=%zu\n",
+                 "rtp_transport=%s rtp_port_min=%u rtp_port_max=%u rtp_ports=%zu\n",
                  config_.sip_ip.c_str(),
                  static_cast<unsigned>(sip_server_->local_port()),
                  static_cast<unsigned>(http_server_->local_port()),
+                 RtpTransportModeName(config_.rtp_transport),
                  static_cast<unsigned>(config_.rtp_port_min),
                  static_cast<unsigned>(config_.rtp_port_max),
                  port_pool_->FreeCount());

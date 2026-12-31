@@ -241,7 +241,8 @@ bool SipServer::SendInvite(const std::string& device_id,
                            uint16_t rtp_port,
                            uint32_t ssrc,
                            const std::string& call_id,
-                           uint32_t cseq) {
+                           uint32_t cseq,
+                           RtpTransportMode transport) {
     if (fd_ < 0 || rtp_port == 0 || call_id.empty() || cseq == 0) {
         return false;
     }
@@ -260,7 +261,7 @@ bool SipServer::SendInvite(const std::string& device_id,
     const std::string branch = NextBranch();
     const std::string from_tag = NextTag();
     const std::string remote_uri = "sip:" + device_id + "@" + dev->peer_ip + ":" + std::to_string(dev->peer_port);
-    const std::string sdp = BuildGbInviteSdp(config_.server_id, device_id, config_.public_ip, rtp_port, ssrc);
+    const std::string sdp = BuildGbInviteSdp(config_.server_id, device_id, config_.public_ip, rtp_port, ssrc, transport);
     const std::string subject = device_id + ":" + FormatGbSsrc(ssrc) + "," + config_.server_id + ":0";
 
     SipDialog dialog;
@@ -609,8 +610,13 @@ void SipServer::HandleResponse(const SipMessage& msg,
 
         if (!msg.body.empty()) {
             GbSdpInfo sdp_info;
-            if (ParseGbSdp(msg.body, sdp_info) && sdp_info.has_ssrc) {
-                active.dialog.ssrc = sdp_info.ssrc;
+            if (ParseGbSdp(msg.body, sdp_info)) {
+                active.dialog.has_answer_sdp = true;
+                active.dialog.answer_transport = sdp_info.transport;
+                active.dialog.answer_setup = sdp_info.setup;
+                if (sdp_info.has_ssrc) {
+                    active.dialog.ssrc = sdp_info.ssrc;
+                }
             }
         }
         active.dialog.confirmed = true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "reactor/event_loop.h"
+#include "rtp/rtp_transport.h"
 #include "sip/device_manager.h"
 #include "sip/sip_message.h"
 
@@ -44,6 +45,9 @@ struct SipDialog {
     uint32_t next_cseq{2};
     uint32_t ssrc{0};
     uint16_t rtp_port{0};
+    bool has_answer_sdp{false};
+    RtpTransportMode answer_transport{RtpTransportMode::Udp};
+    std::string answer_setup;
     bool confirmed{false};
 };
 
@@ -78,7 +82,8 @@ public:
                     uint16_t rtp_port,
                     uint32_t ssrc,
                     const std::string& call_id,
-                    uint32_t cseq = 1);
+                    uint32_t cseq = 1,
+                    RtpTransportMode transport = RtpTransportMode::Udp);
 
     // Idempotent teardown: sends BYE if confirmed, or CANCEL if still pending, to registered peer_ip:port.
     bool SendBye(const std::string& call_id);

@@ -388,7 +388,7 @@ private:
                 state_ = ConnState::PendingStream;
                 device_id_ = route.device_id;
                 subscribed_ = true;
-                (void)server.stream_manager_.Subscribe(device_id_, this);
+                (void)server.stream_manager_.Subscribe(device_id_, this, route.transport_override);
                 // Subscribe may synchronously invoke OnStreamError or trigger slow-client CloseSession.
                 return server.HasSession(my_fd);
             }

@@ -89,6 +89,38 @@ void AppendJsonEscaped(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
+bool ParseTransportQueryParam(std::string_view target,
+                              std::optional<RtpTransportMode>& out) {
+    out.reset();
+    const size_t qpos = target.find('?');
+    if (qpos == std::string_view::npos) {
+        return true;
+    }
+    std::string_view query = target.substr(qpos + 1);
+    while (!query.empty()) {
+        const size_t amp = query.find('&');
+        const std::string_view pair =
+            (amp == std::string_view::npos) ? query : query.substr(0, amp);
+        query = (amp == std::string_view::npos) ? std::string_view{} : query.substr(amp + 1);
+        if (pair.empty()) {
+            continue;
+        }
+        const size_t eq = pair.find('=');
+        const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+        if (key == "transport") {
+            if (eq == std::string_view::npos) {
+                return false;
+            }
+            const auto mode = ParseQueryRtpTransportMode(pair.substr(eq + 1));
+            if (!mode.has_value()) {
+                return false;
+            }
+            out = *mode;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 HttpParseStatus ParseHttpRequest(std::string_view buf,
@@ -193,21 +225,21 @@ HttpParseStatus ParseHttpRequest(std::string_view buf,
 
 HttpRoute RouteHttpRequest(const HttpRequest& req) {
     if (HasUnsafePath(req.path)) {
-        return HttpRoute{HttpRouteKind::BadRequest, ""};
+        return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
     }
 
     if (req.method == "OPTIONS") {
-        return HttpRoute{HttpRouteKind::OptionsPreflight, ""};
+        return HttpRoute{HttpRouteKind::OptionsPreflight, "", std::nullopt};
     }
     if (req.method != "GET") {
-        return HttpRoute{HttpRouteKind::MethodNotAllowed, ""};
+        return HttpRoute{HttpRouteKind::MethodNotAllowed, "", std::nullopt};
     }
 
     if (req.path == "/" || req.path == "/index.html") {
-        return HttpRoute{HttpRouteKind::IndexHtml, ""};
+        return HttpRoute{HttpRouteKind::IndexHtml, "", std::nullopt};
     }
     if (req.path == "/api/streams") {
-        return HttpRoute{HttpRouteKind::ApiStreams, ""};
+        return HttpRoute{HttpRouteKind::ApiStreams, "", std::nullopt};
     }
 
     constexpr std::string_view kLivePrefix = "/live/";
@@ -217,16 +249,20 @@ HttpRoute RouteHttpRequest(const HttpRequest& req) {
         const std::string_view rest = std::string_view(req.path).substr(kLivePrefix.size());
         if (rest.size() <= kFlvSuffix.size() ||
             rest.substr(rest.size() - kFlvSuffix.size()) != kFlvSuffix) {
-            return HttpRoute{HttpRouteKind::BadRequest, ""};
+            return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
         }
         const std::string_view dev_id = rest.substr(0, rest.size() - kFlvSuffix.size());
         if (!IsValidDeviceId(dev_id)) {
-            return HttpRoute{HttpRouteKind::BadRequest, ""};
+            return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
         }
-        return HttpRoute{HttpRouteKind::LiveFlv, std::string(dev_id)};
+        std::optional<RtpTransportMode> transport_override;
+        if (!ParseTransportQueryParam(req.target, transport_override)) {
+            return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
+        }
+        return HttpRoute{HttpRouteKind::LiveFlv, std::string(dev_id), transport_override};
     }
 
-    return HttpRoute{HttpRouteKind::NotFound, ""};
+    return HttpRoute{HttpRouteKind::NotFound, "", std::nullopt};
 }
 
 std::string BuildFlvStreamResponseHeaders(bool chunked) {
@@ -327,6 +363,8 @@ std::string BuildStreamsJson(const std::vector<DeviceSession>& devices,
         AppendJsonEscaped(out, s.device_id);
         out += ",\"state\":";
         AppendJsonEscaped(out, s.state);
+        out += ",\"transport\":";
+        AppendJsonEscaped(out, s.transport.empty() ? "udp" : s.transport);
         out += ",\"rtp_port\":";
         out += std::to_string(s.rtp_port);
         out += ",\"ssrc\":";

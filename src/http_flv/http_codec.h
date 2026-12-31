@@ -1,9 +1,11 @@
 #pragma once
 
 #include "media/stream_session.h"
+#include "rtp/rtp_transport.h"
 #include "sip/device_manager.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +42,7 @@ enum class HttpRouteKind {
 struct HttpRoute {
     HttpRouteKind kind{HttpRouteKind::NotFound};
     std::string device_id;
+    std::optional<RtpTransportMode> transport_override;
 };
 
 // Incremental HTTP/1.1 request-header parser: handles partial TCP reads and rejects oversized/malformed headers.

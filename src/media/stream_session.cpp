@@ -1,5 +1,8 @@
 #include "media/stream_session.h"
 
+#include "rtp/rtp_tcp_passive_receiver.h"
+#include "rtp/rtp_udp_receiver.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -46,7 +49,9 @@ StreamSession::StreamSession(EventLoop& loop,
                              uint16_t rtp_port,
                              uint32_t ssrc,
                              StreamSessionConfig config,
-                             CloseRequestCallback on_close_request)
+                             CloseRequestCallback on_close_request,
+                             RtpTransportMode transport_mode,
+                             std::string expected_peer_ip)
     : loop_(loop),
       sip_server_(sip_server),
       port_pool_(port_pool),
@@ -56,6 +61,8 @@ StreamSession::StreamSession(EventLoop& loop,
       ssrc_(ssrc),
       config_(config),
       on_close_request_(std::move(on_close_request)),
+      transport_mode_(transport_mode),
+      expected_peer_ip_(std::move(expected_peer_ip)),
       ps_demuxer_([this](const PsVideoFrame& frame) { OnPsVideoFrame(frame); }),
       media_source_(config_.max_gop_bytes, [this]() { OnMediaReady(); }) {}
 
@@ -73,23 +80,44 @@ bool StreamSession::Start() {
         return false;
     }
 
-    rtp_receiver_ = std::make_unique<RtpUdpReceiver>(
-        loop_,
-        rtp_port_,
-        ssrc_,
-        [this](uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len) {
-            OnRtpOrdered(seq, ts, payload, len);
-        },
-        config_.rtp_reorder_window,
-        config_.rtp_reorder_timeout_ms,
-        config_.rtp_recv_buf_bytes);
+    if (transport_mode_ == RtpTransportMode::TcpPassive) {
+        rtp_receiver_ = std::make_unique<RtpTcpPassiveReceiver>(
+            loop_,
+            rtp_port_,
+            ssrc_,
+            [this](uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len) {
+                OnRtpPayload(seq, ts, payload, len);
+            },
+            [this](const char* reason) {
+                if (state_ != StreamState::Closing && on_close_request_) {
+                    auto cb = on_close_request_;
+                    const std::string dev = device_id_;
+                    cb(dev, 502, reason, true);
+                }
+            },
+            expected_peer_ip_,
+            config_.rtp_recv_buf_bytes,
+            config_.tcp_max_frames_per_tick,
+            sip_server_.config().bind_ip);
+    } else {
+        rtp_receiver_ = std::make_unique<RtpUdpReceiver>(
+            loop_,
+            rtp_port_,
+            ssrc_,
+            [this](uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len) {
+                OnRtpPayload(seq, ts, payload, len);
+            },
+            config_.rtp_reorder_window,
+            config_.rtp_reorder_timeout_ms,
+            config_.rtp_recv_buf_bytes);
+    }
 
     if (!rtp_receiver_->Start()) {
         rtp_receiver_.reset();
         return false;
     }
 
-    if (!sip_server_.SendInvite(device_id_, rtp_port_, ssrc_, call_id_, 1)) {
+    if (!sip_server_.SendInvite(device_id_, rtp_port_, ssrc_, call_id_, 1, transport_mode_)) {
         rtp_receiver_->Stop();
         rtp_receiver_.reset();
         return false;
@@ -149,6 +177,17 @@ void StreamSession::OnInviteOk(const SipDialog& dialog) {
     if (state_ == StreamState::Closing) {
         return;
     }
+    if (transport_mode_ == RtpTransportMode::TcpPassive && dialog.has_answer_sdp) {
+        if (dialog.answer_transport != RtpTransportMode::TcpPassive ||
+            dialog.answer_setup == "passive") {
+            if (on_close_request_) {
+                auto cb = on_close_request_;
+                const std::string dev = device_id_;
+                cb(dev, 502, "Incompatible 200 OK SDP Transport", true);
+            }
+            return;
+        }
+    }
     if (dialog.ssrc != 0 && dialog.ssrc != ssrc_) {
         ssrc_ = dialog.ssrc;
         if (rtp_receiver_) {
@@ -192,11 +231,12 @@ StreamStatsSnapshot StreamSession::Stats() const {
     StreamStatsSnapshot snap;
     snap.device_id = device_id_;
     snap.state = StreamStateName(state_);
+    snap.transport = RtpTransportModeName(transport_mode_);
     snap.rtp_port = rtp_port_;
     snap.ssrc = ssrc_;
     snap.sinks = media_source_.sink_count();
     if (rtp_receiver_) {
-        const auto& rstats = rtp_receiver_->stats();
+        const auto rstats = rtp_receiver_->Stats();
         snap.rtp_received = rstats.total_received;
         snap.rtp_reordered = rstats.reordered_recovered;
         snap.rtp_lost = rstats.lost_packets;
@@ -205,7 +245,7 @@ StreamStatsSnapshot StreamSession::Stats() const {
     return snap;
 }
 
-void StreamSession::OnRtpOrdered(uint16_t, uint32_t, const uint8_t* payload, size_t len) {
+void StreamSession::OnRtpPayload(uint16_t, uint32_t, const uint8_t* payload, size_t len) {
     if (state_ == StreamState::Closing || payload == nullptr || len == 0) {
         return;
     }

@@ -48,7 +48,9 @@ StreamManager::~StreamManager() {
     }
 }
 
-bool StreamManager::Subscribe(const std::string& device_id, MediaSink* sink) {
+bool StreamManager::Subscribe(const std::string& device_id,
+                              MediaSink* sink,
+                              std::optional<RtpTransportMode> transport_override) {
     if (sink == nullptr || stopping_) {
         return false;
     }
@@ -60,10 +62,12 @@ bool StreamManager::Subscribe(const std::string& device_id, MediaSink* sink) {
         return true;
     }
 
-    if (!sip_server_.device_manager().FindDevice(device_id).has_value()) {
+    const auto dev = sip_server_.device_manager().FindDevice(device_id);
+    if (!dev.has_value()) {
         sink->OnStreamError(404, "Device Not Found");
         return false;
     }
+    const RtpTransportMode transport_mode = transport_override.value_or(config_.default_transport);
 
     const size_t free_ports = port_pool_.FreeCount();
     if (free_ports == 0) {
@@ -100,7 +104,9 @@ bool StreamManager::Subscribe(const std::string& device_id, MediaSink* sink) {
             config_,
             [this](const std::string& dev_id, int status, const char* reason, bool send_bye) {
                 DestroySession(dev_id, status, reason, send_bye);
-            });
+            },
+            transport_mode,
+            dev->peer_ip);
 
         if (candidate->Start()) {
             session = std::move(candidate);

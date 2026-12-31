@@ -30,8 +30,10 @@ public:
     // Subscribes sink to device_id:
     // - offline device -> immediately calls sink->OnStreamError(404, ...) and returns false
     // - existing Inviting/Streaming/IdleWait session -> coalesces/reuses without new port/INVITE
-    // - cold start -> acquires even port, opens UDP receiver, sends INVITE
-    bool Subscribe(const std::string& device_id, MediaSink* sink);
+    // - cold start -> acquires even port, opens UDP or TCP Passive receiver, sends INVITE
+    bool Subscribe(const std::string& device_id,
+                   MediaSink* sink,
+                   std::optional<RtpTransportMode> transport_override = std::nullopt);
     void Unsubscribe(const std::string& device_id, MediaSink* sink);
 
     size_t ActiveStreamCount() const;

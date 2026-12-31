@@ -119,6 +119,17 @@ bool LoadConfigFromString(std::string_view content, GatewayConfig& out, std::str
             ok = ParseUint(val, out.keepalive_timeout_ms);
         } else if (key == "nonce_ttl_ms") {
             ok = ParseUint(val, out.nonce_ttl_ms);
+        } else if (key == "rtp_transport") {
+            std::string raw_transport;
+            ok = ParseStringValue(val, raw_transport);
+            if (ok) {
+                const auto parsed = ParseConfigRtpTransportMode(raw_transport);
+                if (parsed.has_value()) {
+                    out.rtp_transport = *parsed;
+                } else {
+                    ok = false;
+                }
+            }
         } else if (key == "rtp_port_min") {
             ok = ParseUint(val, out.rtp_port_min);
         } else if (key == "rtp_port_max") {

@@ -12,6 +12,8 @@ keepalive_timeout_ms = 90000
 nonce_ttl_ms = 30000
 
 [rtp]
+# "udp" (default) or "tcp_passive" (RFC 4571 passive listen; requires TCP port range open in firewall)
+rtp_transport = "udp"
 rtp_port_min = 10000
 rtp_port_max = 20000
 rtp_reorder_window = 64

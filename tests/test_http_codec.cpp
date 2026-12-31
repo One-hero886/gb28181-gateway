@@ -198,10 +198,14 @@ void TestListDevicesAndStreamsJson() {
         "{\"device_id\":\"34020000001320000001\",\"peer\":\"10.0.0.1:5061\",\"last_seen_ms\":1000},"
         "{\"device_id\":\"34020000001320000002\",\"peer\":\"10.0.0.2:5062\",\"last_seen_ms\":2000}"
         "],\"streams\":["
-        "{\"device_id\":\"34020000001320000001\",\"state\":\"Streaming\",\"rtp_port\":10000,"
+        "{\"device_id\":\"34020000001320000001\",\"state\":\"Streaming\",\"transport\":\"udp\",\"rtp_port\":10000,"
         "\"ssrc\":100000001,\"sinks\":2,\"rtp_received\":120,\"rtp_reordered\":3,\"rtp_lost\":1,\"frames\":45}"
         "]}";
     EXPECT_EQ(json, expected);
+
+    snap.transport = "tcp_passive";
+    const std::string json_tcp = gb28181::BuildStreamsJson(devices, {snap});
+    EXPECT_TRUE(json_tcp.find("\"transport\":\"tcp_passive\"") != std::string::npos);
 
     // JSON escaping check on quotes / backslashes.
     gb28181::DeviceSession tricky;

@@ -23,7 +23,9 @@ target_link_libraries(gw_reactor PUBLIC gw_compile_options)
 
 add_library(gw_rtp STATIC
     src/rtp/port_pool.cpp
+    src/rtp/rfc4571_framer.cpp
     src/rtp/rtp_reorder.cpp
+    src/rtp/rtp_tcp_passive_receiver.cpp
     src/rtp/rtp_udp_receiver.cpp
 )
 target_include_directories(gw_rtp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -156,3 +158,15 @@ add_test(NAME gb_simulator_rtp COMMAND test_gb_simulator_rtp)
 add_executable(test_gateway_e2e tests/test_gateway_e2e.cpp)
 target_link_libraries(test_gateway_e2e PRIVATE gw_app gw_sim_core gw_http_flv gw_demux gw_reactor)
 add_test(NAME gateway_e2e COMMAND test_gateway_e2e)
+
+add_executable(test_rfc4571_sdp tests/test_rfc4571_sdp.cpp)
+target_link_libraries(test_rfc4571_sdp PRIVATE gw_rtp gw_sip gw_http_flv gw_common)
+add_test(NAME rfc4571_sdp COMMAND test_rfc4571_sdp)
+
+add_executable(test_rtp_tcp_passive tests/test_rtp_tcp_passive.cpp)
+target_link_libraries(test_rtp_tcp_passive PRIVATE gw_rtp gw_reactor)
+add_test(NAME rtp_tcp_passive COMMAND test_rtp_tcp_passive)
+
+add_executable(test_tcp_passive_e2e tests/test_tcp_passive_e2e.cpp)
+target_link_libraries(test_tcp_passive_e2e PRIVATE gw_app gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
+add_test(NAME tcp_passive_e2e COMMAND test_tcp_passive_e2e)

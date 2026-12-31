@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately; builds on v1 tickets 01–06)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 固定样本单测覆盖 RFC 4571 2B 长度头拆跨半包、多帧粘包、合法 RFC 3550 载荷还原及非法帧长（`0`、`11`）立即报错不越界
-- [ ] `BuildGbInviteSdp` / `ParseGbSdp` 正确生成并反解 `m=video <port> TCP/RTP/AVP 96`、`a=setup:passive`、`a=connection:new` 与 `y=` SSRC
-- [ ] `RtpTcpPassiveReceiver` 复用 `PortPool` 偶数端口，接通第 1 个连接后立即关闭 `listen_fd` 拒绝后续连接，执行 SSRC 过滤（含 200 OK `y=` 覆盖）与每 tick `256` 帧读预算
-- [ ] TCP 遇到非法帧长、畸形 RTP、对端 `FIN/RST`、5s 未连入/未出帧或 10s 静默时，仅销毁该 `StreamSession` 并原子归还端口，不影响同网关其他活跃流
-- [ ] 配置项 `rtp_transport` 默认 `"udp"` 100% 兼容 v1；冷启动支持 `?transport=tcp|udp` 覆盖且 `/api/streams` 输出流传输模式
-- [ ] 全量 CTest（含 v1 全部 17 套件及新增 TCP Passive 套件）在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过
+- [x] 固定样本单测覆盖 RFC 4571 2B 长度头拆跨半包、多帧粘包、合法 RFC 3550 载荷还原及非法帧长（`0`、`11`）立即报错不越界
+- [x] `BuildGbInviteSdp` / `ParseGbSdp` 正确生成并反解 `m=video <port> TCP/RTP/AVP 96`、`a=setup:passive`、`a=connection:new` 与 `y=` SSRC
+- [x] `RtpTcpPassiveReceiver` 复用 `PortPool` 偶数端口，接通第 1 个连接后立即关闭 `listen_fd` 拒绝后续连接，执行 SSRC 过滤（含 200 OK `y=` 覆盖）与每 tick `256` 帧读预算
+- [x] TCP 遇到非法帧长、畸形 RTP、对端 `FIN/RST`、5s 未连入/未出帧或 10s 静默时，仅销毁该 `StreamSession` 并原子归还端口，不影响同网关其他活跃流
+- [x] 配置项 `rtp_transport` 默认 `"udp"` 100% 兼容 v1；冷启动支持 `?transport=tcp|udp` 覆盖且 `/api/streams` 输出流传输模式
+- [x] 全量 CTest（含 v1 全部 17 套件及新增 TCP Passive 套件）在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过

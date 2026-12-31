@@ -61,9 +61,10 @@ std::string BuildGbInviteSdp(std::string_view server_id,
                              std::string_view device_id,
                              std::string_view public_ip,
                              uint16_t rtp_port,
-                             uint32_t ssrc) {
+                             uint32_t ssrc,
+                             RtpTransportMode transport) {
     std::string sdp;
-    sdp.reserve(256);
+    sdp.reserve(288);
     sdp += "v=0\r\n";
     sdp += "o=";
     sdp.append(server_id.empty() ? device_id : server_id);
@@ -80,9 +81,17 @@ std::string BuildGbInviteSdp(std::string_view server_id,
     sdp += "t=0 0\r\n";
     sdp += "m=video ";
     sdp += std::to_string(rtp_port);
-    sdp += " RTP/AVP 96\r\n";
+    if (transport == RtpTransportMode::TcpPassive) {
+        sdp += " TCP/RTP/AVP 96\r\n";
+    } else {
+        sdp += " RTP/AVP 96\r\n";
+    }
     sdp += "a=recvonly\r\n";
     sdp += "a=rtpmap:96 PS/90000\r\n";
+    if (transport == RtpTransportMode::TcpPassive) {
+        sdp += "a=setup:passive\r\n";
+        sdp += "a=connection:new\r\n";
+    }
     sdp += "y=";
     sdp += FormatGbSsrc(ssrc);
     sdp += "\r\n";
@@ -142,11 +151,23 @@ bool ParseGbSdp(std::string_view sdp, GbSdpInfo& out) {
                     continue;
                 }
                 uint16_t port = 0;
-                if (!ParseUint(rest.substr(0, sp1), port) || port == 0) {
+                if (!ParseUint(rest.substr(0, sp1), port)) {
                     continue;
                 }
                 const size_t sp2 = rest.find(' ', sp1 + 1);
                 if (sp2 == std::string_view::npos) {
+                    continue;
+                }
+                const std::string_view proto = rest.substr(sp1 + 1, sp2 - sp1 - 1);
+                RtpTransportMode parsed_transport = RtpTransportMode::Udp;
+                if (proto == "TCP/RTP/AVP") {
+                    parsed_transport = RtpTransportMode::TcpPassive;
+                } else if (proto == "RTP/AVP") {
+                    if (port == 0) {
+                        continue;
+                    }
+                    parsed_transport = RtpTransportMode::Udp;
+                } else {
                     continue;
                 }
                 std::string_view pt_sv = rest.substr(sp2 + 1);
@@ -160,6 +181,7 @@ bool ParseGbSdp(std::string_view sdp, GbSdpInfo& out) {
                 }
                 out.port = port;
                 out.payload_type = pt;
+                out.transport = parsed_transport;
                 has_m = true;
             } else {
                 section = Section::OtherMedia;
@@ -167,6 +189,10 @@ bool ParseGbSdp(std::string_view sdp, GbSdpInfo& out) {
         } else if (type == 'a' && section != Section::OtherMedia) {
             if (val == "recvonly" || val == "sendonly" || val == "sendrecv") {
                 out.direction.assign(val);
+            } else if (val.substr(0, 6) == "setup:") {
+                out.setup.assign(val.substr(6));
+            } else if (val.substr(0, 11) == "connection:") {
+                out.connection.assign(val.substr(11));
             } else if (val.substr(0, 7) == "rtpmap:") {
                 // a=rtpmap:<pt> <codec>/<clock_rate>
                 const std::string_view rest = val.substr(7);
