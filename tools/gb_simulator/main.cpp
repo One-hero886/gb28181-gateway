@@ -27,7 +27,10 @@ void PrintUsage(const char* prog) {
                  "  --seed <uint32>          Fixed PRNG seed (default 42)\n"
                  "  --keepalive-ms <ms>      Keepalive interval in ms (default 30000)\n"
                  "  --no-rtp                 Reply 200 OK to INVITE but send no RTP (504 test)\n"
-                 "  --stop-after-ms <ms>     Stop sending RTP after N ms (upstream timeout test)\n",
+                 "  --stop-after-ms <ms>     Stop sending RTP after N ms (upstream timeout test)\n"
+                 "  --channels <1..256>      Multi-channel NVR Catalog mode "
+                 "(default 1: v1 single-channel, no Catalog)\n"
+                 "  --tcp-framing <mode>     TCP Passive RFC 4571 framing: normal|coalesce|split (default normal)\n",
                  prog);
 }
 

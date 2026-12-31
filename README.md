@@ -1,37 +1,38 @@
-# gb28181-gateway (v1)
+# gb28181-gateway (v2)
 
-轻量级 Linux **C++17**、**零第三方库依赖** 的 GB/T 28181 流媒体网关：完成国标设备 SIP 注册鉴权、心跳保活、按需 `INVITE` 点播与空闲 `BYE` 停流，经每流独占动态偶数 UDP 端口池接收 `RTP (MPEG-PS)` 媒体流、16 位回绕乱序重排与流式 PS/H.264 解封装，最终以零拷贝共享 `MediaSource` + 1-GOP 秒开缓存通过 **HTTP-FLV (Chunked)** 实时分发给浏览器（`flv.js`）与 `ffplay`。
+轻量级 Linux **C++17**、**零第三方库依赖** 的 GB/T 28181 流媒体网关：在 v1 的 SIP 注册鉴权、心跳保活、按需 `INVITE` / 空闲 `BYE`、每流独占动态偶数端口池收流、16 位回绕乱序重排与流式 PS/H.264 解封装基础上，v2 新增 **Catalog 多通道设备目录发现**、**RTP over TCP Passive（RFC 4571）收流** 与 **RTSP 输出** 三大能力；媒体仍经零拷贝共享 `MediaSource` + 1-GOP 秒开缓存实时分发到 **HTTP-FLV (Chunked)**（浏览器 `flv.js` / `ffplay`）与 **RTSP** 客户端。
 
 ---
 
 ## 1. 架构与数据流
 
 ```text
-[国标摄像头 / 自研 gb_simulator]
-   ├── SIP/UDP :5060           (REGISTER / 401 Digest MD5 / Keepalive / INVITE / ACK / BYE / CANCEL)
-   └── RTP/UDP :10000-20000    (每流独占 1 个偶数端口，PT=96 MPEG-PS 承载 H.264)
+[国标摄像头 / 自研 gb_simulator（--channels N 多通道 NVR + UDP/TCP Passive 推流）]
+   ├── SIP/UDP :5060 / 15060      (REGISTER / 401 Digest MD5 / Keepalive / Catalog / INVITE / ACK / BYE / CANCEL)
+   ├── RTP/UDP :10000-20000       (每流独占 1 个偶数端口，PT=96 MPEG-PS 承载 H.264)
+   └── RTP/TCP Passive :10000-20000 (RFC 4571 2B 长度头 + RTP，设备主动连入网关监听端口)
             │
             ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│               单线程 Linux epoll + timerfd Reactor (C++17, 零依赖)          │
-│                                                                            │
-│  SipServer ──► DeviceManager (RFC 2617 MD5 鉴权, 90s 心跳超时/注册过期)     │
-│      │                                                                     │
-│      ▼  (按需 INVITE + Timer A 重传 / 15s 空闲 BYE / Pending 取消 CANCEL)   │
-│  StreamManager ──► StreamSession (单流故障唯一隔离单元)                     │
-│      │  独占 UDP fd (SO_RCVBUF=4MB) + SSRC 过滤                             │
-│      │  + RtpReorderBuffer (64 槽, 65535→0 回绕, 40ms 丢包超时)             │
-│      │  + PsDemuxer (0xBA/BB/BC/E0, 33 位 PTS/DTS 展开, 连续 ES AU 切帧)    │
-│      │  (10s 无 RTP 静默自动销毁该流，不影响其他通道)                        │
-│      ▼                                                                     │
-│  MediaSource (shared_ptr<const MediaFrame> 零拷贝 + 最新 SPS/PPS + 1 GOP)   │
-│      │  MediaSink 抽象接缝 (v2 可平滑扩展 RTMP / RTSP)                      │
-│      ▼                                                                     │
-│  HttpServer :8080                                                          │
-│   ├── GET /live/<20位DeviceID>.flv  (冷启动 Pending 5s→504; 4MB 断慢客)     │
-│   ├── GET /api/streams              (只读设备、活跃流与丢包/重排 JSON)       │
-│   └── GET / | /index.html           (flv.js 实时预览页)                     │
-└────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                单线程 Linux epoll + timerfd Reactor (C++17, 零依赖)            │
+│                                                                              │
+│  SipServer ──► DeviceManager (MD5 鉴权 / 心跳超时；Catalog 分片合并 → 通道表)  │
+│      │        CatalogAssembler（SN/SumNum 分片聚合，支持 NVR 多通道）           │
+│      ▼  (按需 INVITE + Timer A 重传 / 空闲 BYE / Pending CANCEL；UDP|tcp_passive)│
+│  StreamManager ──► StreamSession (单流故障唯一隔离单元)                         │
+│      │  UDP 收流 或 TCP Passive 监听（共用偶数端口池；RFC 4571 拆帧）            │
+│      │  + RtpReorderBuffer (64 槽, 65535→0 回绕, 40ms 丢包超时)                 │
+│      │  + PsDemuxer (0xBA/BB/BC/E0, 33 位 PTS/DTS 展开, 连续 ES AU 切帧)        │
+│      │  (上游超时静默自动销毁该流，不影响其他通道)                               │
+│      ▼                                                                       │
+│  MediaSource (shared_ptr<const MediaFrame> 零拷贝 + 最新 SPS/PPS + 1 GOP)      │
+│      ├──► HttpServer :8080 (HTTP-FLV Chunked；?transport=tcp|udp 冷启动覆盖)    │
+│      │      ├── GET /live/<20位ChannelID>.flv (Pending 超时 504; 4MB 断慢客)     │
+│      │      ├── GET /api/streams  (设备/通道/活跃流 JSON)                      │
+│      │      └── GET / | /index.html (flv.js 实时预览，按通道点播)               │
+│      └──► RtspServer :8554 (RTSP/1.0 + SDP + RFC 6184 H.264 RTP；TCP 交织/UDP) │
+│             └── RTSP DESCRIBE/SETUP/PLAY/TEARDOWN/GET_PARAMETER               │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 核心模块划分
@@ -40,13 +41,15 @@
 | :--- | :--- | :--- |
 | `gw_common` | `src/common/` | RFC 1321 MD5、极简 `.toml/.ini` 配置加载 |
 | `gw_reactor` | `src/reactor/` | Linux `epoll + timerfd` 单线程事件循环 |
-| `gw_rtp` | `src/rtp/` | 偶数端口池（`10000–20000`）、RFC 3550 零拷贝解析、64 槽 16 位回绕重排、非阻塞 UDP 收流 |
+| `gw_rtp` | `src/rtp/` | 偶数端口池（`10000–20000`，UDP 与 TCP Passive 共享）、RFC 3550 零拷贝解析、64 槽 16 位回绕重排、非阻塞 UDP 收流、TCP Passive 被动监听与 RFC 4571 拆帧 |
 | `gw_demux` | `src/demux/` | 流式 MPEG-PS 解封装、33 位 PTS/DTS 回绕展开、连续 ES H.264 AU 切帧、Annex-B ↔ AVCC |
-| `gw_sip` | `src/sip/` | SIP 编解码（支持多 `Via` 与紧凑头）、Digest MD5 鉴权、GB SDP (`y=` SSRC)、`DeviceManager`、`SipServer` |
-| `gw_media` | `src/media/` | `MediaFrame`、`MediaSource`（1-GOP 缓存 + 中途 SPS/PPS 变更）、`StreamSession`、`StreamManager` |
+| `gw_sip` | `src/sip/` | SIP 编解码（多 `Via`/紧凑头）、Digest MD5 鉴权、GB SDP（`y=` SSRC、`TCP/RTP/AVP` + `a=setup`）、`DeviceManager` 多通道目录、`CatalogAssembler` 分片合并、`SipServer` |
+| `gw_media` | `src/media/` | `MediaFrame`、`MediaSource`（1-GOP 缓存 + 中途 SPS/PPS 变更）、`StreamSession`（UDP / TCP Passive 收流、`?transport=tcp\|udp` 覆盖）、`StreamManager` |
 | `gw_http_flv` | `src/http_flv/` | `FlvMuxer`（含 `TimestampExtended` 与 SI24 CTS）、增量 HTTP 解析与安全路由、`HttpServer`（4MB 慢客断连、写预算、Slowloris 超时） |
-| `gw_app` | `src/app/`, `src/main.cpp` | 主程序装配、CLI 参数解析、端口冲突快速退出、`signalfd` `SIGINT`/`SIGTERM` 优雅停机 |
-| `gb_simulator` | `tools/gb_simulator/` | 零依赖 GB28181 模拟推流器（Digest MD5、Keepalive、INVITE/ACK/BYE、固定种子乱序/丢包/回绕注入） |
+| `gw_rtsp` | `src/rtsp/` | RTSP/1.0 报文编解码与路由、SDP（`sprop-parameter-sets`/`profile-level-id`/`a=control`）、RFC 6184 H.264 RTP 打包（Single NALU/FU-A、TCP `$` 交织、UDP）、非阻塞 `RtspServer` 与 `RtspSession`（实现 `MediaSink`） |
+| `gw_app` | `src/app/`, `src/main.cpp` | 主程序装配（HTTP + RTSP + SIP + 媒体）、CLI 参数解析、端口冲突快速退出、`signalfd` `SIGINT`/`SIGTERM` 优雅停机 |
+| `gw_sim_core` | `tools/gb_simulator/` | 模拟器核心静态库：`sim_catalog` 纯函数（通道 ID/分片 Catalog XML）、多会话（按 `call_id` 隔离）、TCP Passive 推流状态机、`--tcp-framing normal\|coalesce\|split` 与背压 |
+| `gb_simulator` | `tools/gb_simulator/` | 零依赖 GB28181 模拟推流器（Digest MD5、Keepalive、Catalog 多通道、INVITE/ACK/BYE、固定种子乱序/丢包/回绕注入） |
 
 ---
 
@@ -91,6 +94,24 @@ cmake --build build-release -j
 
 ![HTTP-FLV 实时预览](docs/assets/playback.png)
 
+### 2.5 `gb_simulator` 常用参数
+
+```bash
+# v2 多通道 NVR（Catalog 2 通道）+ TCP Passive 推流（默认 normal 帧模式）
+./build/gb_simulator --server-ip 127.0.0.1 --server-port 15060 \
+  --device-id 34020000001320000001 --password 12345678 \
+  --ps-file /tmp/test.ps --fps 25 --channels 2 --keepalive-ms 2000 \
+  --tcp-framing normal
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--channels <1..256>` | 通道数量，默认 `1`（保持 v1 单通道行为，不响应 Catalog 查询）；`>=2` 时以 NVR 模式应答分片 Catalog，通道 ID 从 `34020000001310000001` 递增 |
+| `--tcp-framing <normal\|coalesce\|split>` | TCP Passive 推流的 RFC 4571 分帧模式，默认 `normal`；`coalesce` 同 tick 拼批（≤16 帧/64KB），`split` 单帧三段（1B/1B/剩余，段间 1ms，用于半包边界验证，发得较慢属预期） |
+| `--start-seq <n>` / `--reorder <0..100>` / `--loss <0..100>` / `--seed <n>` | 确定性 RTP 序号起点、重排/丢包注入比例与固定种子 |
+| `--no-rtp` | INVITE 回 200 OK 但不推 RTP（用于 504 故障验证） |
+| `--stop-after-ms <ms>` | 到点停止推流（用于上游静默超时验证） |
+
 ---
 
 ## 3. 配置说明（`gateway.toml`）
@@ -105,7 +126,9 @@ cmake --build build-release -j
 | `password` | `"12345678"` | **必填**；显式设为 `""` 可免鉴权本地联调 |
 | `keepalive_timeout_ms` | `90000` | 心跳离线判定超时（同时受注册 `Expires` 上限约束） |
 | `nonce_ttl_ms` | `30000` | Digest 一次性 `nonce` 有效期 |
-| `rtp_port_min` / `rtp_port_max` | `10000` / `20000` | 每流独占动态偶数 UDP 端口池范围 |
+| `catalog_refresh_ms` | `0` | 定时 Catalog 刷新间隔（0 禁用；注册 `200 OK` 后仍会自动查询一次 Catalog） |
+| `rtp_transport` | `"udp"` | 默认收流模式：`"udp"` 或 `"tcp_passive"`（RFC 4571 被动监听，需防火墙放行 TCP 端口池）；HTTP/RTSP 可用 `?transport=tcp\|udp` 在冷启动时覆盖 |
+| `rtp_port_min` / `rtp_port_max` | `10000` / `20000` | 每流独占动态偶数端口池范围，**UDP 与 TCP Passive 共享** |
 | `rtp_reorder_window` | `64` | 16 位序列号环形重排窗口槽位数 |
 | `rtp_reorder_timeout_ms` | `40` | 缺包最大等待超时（超时跳号防队头阻塞） |
 | `invite_timeout_ms` | `5000` | 冷启动点播挂起 `Pending` 超时（超时回 `504` 并回收端口） |
@@ -113,6 +136,8 @@ cmake --build build-release -j
 | `idle_timeout_ms` | `15000` | 最后观众断开后的空闲回收超时（到期发 `BYE`） |
 | `http_port` | `8080` | HTTP-FLV 与 `/api/streams` 监听端口 |
 | `slow_client_max_bytes` | `4194304` | 单 HTTP 连接待发缓冲上限（4MB，超限仅断开该慢客） |
+| `rtsp_port` | `8554` | RTSP 输出监听端口；设为 `0` 禁用 RTSP 服务 |
+| `rtsp_udp_session_timeout_ms` | `60000` | RTSP UDP 客户端会话保活超时（无活动后断开并回收资源） |
 
 ---
 
@@ -124,18 +149,21 @@ cmake --build build-release -j
    - `RtpUdpReceiver` 过滤 SSRC 并经 `RtpReorderBuffer` 处理 `65535→0` 回绕与乱序；
    - `PsDemuxer` 解析 Pack(`0xBA`)/System(`0xBB`)/PSM(`0xBC`)/Video PES(`0xE0`，含 `PES_packet_length=0`)、展开 33 位 PTS/DTS，并在连续 ES 缓冲上按 `first_mb_in_slice == 0` 切分完整 H.264 Access Unit（忽略音频 PES）；
    - `FlvMuxer` 将 Annex-B 转为 AVCC 封装为 FLV Video Tag（写入 `TimestampExtended` 高 8 位与有符号 24 位 `CompositionTime = PTS - DTS`，完整支持含 B 帧码流），以 HTTP/1.1 Chunked 推送。
+4. **v2 Catalog 多通道发现**：设备注册成功后网关发送 `MESSAGE(Query Catalog)`，设备可回复多个 `MESSAGE(Response Catalog)` 分片（同 `SN`/`SumNum`、`<DeviceList Num>` 分片）；`CatalogAssembler` 按期聚合后写入 `DeviceManager` 通道表（`/api/streams` 的 `devices[].channels[]`），`/live/<ChannelID>.flv` 与 `rtsp://.../live/<ChannelID>` 均可按通道点播，`BYE/CANCEL` 按通道独立回收。
+5. **v2 RTP over TCP Passive（RFC 4571）**：`rtp_transport = "tcp_passive"` 或 URL `?transport=tcp` 时，`INVITE` SDP 携带 `m=video <port> TCP/RTP/AVP 96`、`a=setup:passive`、`a=connection:new`，设备回 `a=setup:active` 并主动连接网关端口；网关按 2 字节大端长度头 + RTP 拆帧后进入同一 `RtpReorderBuffer → PsDemuxer → MediaSource` 管线，端口池与回收逻辑与 UDP 共享。
+6. **v2 RTSP 输出**：`DESCRIBE` 返回真实 `SDP`（`sprop-parameter-sets`、`profile-level-id`、`a=control:trackID=0`），`SETUP` 支持 TCP `interleaved=0-1`（`$` 交织）与 UDP `client_port`，`PLAY/TEARDOWN/GET_PARAMETER` 与 `MediaSink` 对接；首个 RTSP 观众同样可按需触发 `INVITE`。
 
 ---
 
 ## 5. 测试与端到端验收
 
-### 5.1 单元测试与固定十六进制样本（17 个 CTest 套件）
+### 5.1 单元测试与固定十六进制样本（28 个 CTest 套件）
 
 ```bash
 ctest --test-dir build --output-on-failure
 ```
 
-覆盖范围：RFC 3550 复杂包头与畸形防御（B1–B2）、16 位回绕重排与端口池（B3–B4）、MPEG-PS/PSM/33 位 PTS 回绕/跨 PES 撕裂/Annex-B→AVCC（C1–C4）、MD5/Digest/多 Via/紧凑头/设备状态机（A1–A3）、INVITE/ACK/BYE/CANCEL/GOP 缓存、FLV/CTS/TimestampExtended/Chunked/HTTP 安全路由/慢客隔离（D1–D4）、模拟器分包与 `GatewayApp` 回环集成。
+覆盖范围：RFC 3550 复杂包头与畸形防御（B1–B2）、16 位回绕重排与端口池（B3–B4）、MPEG-PS/PSM/33 位 PTS 回绕/跨 PES 撕裂/Annex-B→AVCC（C1–C4）、MD5/Digest/多 Via/紧凑头/设备状态机（A1–A3）、INVITE/ACK/BYE/CANCEL/GOP 缓存、FLV/CTS/TimestampExtended/Chunked/HTTP 安全路由/慢客隔离（D1–D4）、模拟器分包与 `GatewayApp` 回环集成；v2 新增 Catalog 编解码与多通道组装、`RFC 4571` 拆帧与 TCP Passive SDP、TCP Passive 回环、RTSP 报文/SDP Base64/H.264 RTP 打包/`RtspServer` 及模拟器 `sim_catalog` 与 `--tcp-framing` CLI 固定样本用例。
 
 ### 5.2 生成确定性含 B 帧 MPEG-PS 样本
 
@@ -159,6 +187,37 @@ bash scripts/e2e_verify.sh --keep-artifacts
 - 全故障矩阵：离线 `404`、`--no-rtp` `504`、真实 `4MB` 慢客户端隔离、`--stop-after-ms` 上游静默超时；
 - `tcpdump` + `tshark -Y "sip || rtp || http"` 逐字段核对 Digest MD5、`public_ip`、`y=` SSRC、`ACK To tag`、`BYE`、RTP `65535→0` 回绕与 HTTP-FLV Chunked；
 - 全程 ASan/UBSan 零越界、零泄漏核验。
+
+### 5.4 v2 一键环回验收（`scripts/e2e_v2_verify.sh`，仅 E2E，不内置 CTest）
+
+```bash
+bash scripts/e2e_v2_verify.sh                                  # 默认 --tcp-framing normal
+bash scripts/e2e_v2_verify.sh --keep-artifacts                 # 保留日志、FLV 与 pcap
+bash scripts/e2e_v2_verify.sh --tcp-framing coalesce           # TCP Passive 粘包边界冒烟
+bash scripts/e2e_v2_verify.sh --tcp-framing split              # 半包边界 + 源头背压（发得慢属预期）
+BUILD_DIR=/path/to/build bash scripts/e2e_v2_verify.sh         # 覆盖构建目录
+```
+
+脚本使用隔离端口（SIP `15060`、HTTP `18080`、RTSP `18554`、RTP/TCP 端口池 `19100–19140`，不占用公网演示端口），内置 `trap` 清理，自动完成：
+- `gb_simulator --channels 2` 注册 + Catalog Query/Response 分片合并 → `/api/streams` 出现 2 个通道；
+- 通道 1 先以 HTTP-FLV `?transport=tcp` 建立 TCP Passive 流，再并发加入 `ffmpeg -rtsp_transport tcp` 与 `-rtsp_transport udp` 两路 RTSP 观众（URL 不带 query），断言 `sinks=3`；
+- 通道 2 以默认 UDP 并发拉取 HTTP-FLV，断言双通道独立 `rtp_port` 与各自 `transport`；
+- 两路 HTTP-FLV 产物（ch1/ch2）经 `ffmpeg -v error` 0 错码、解码含 B 帧且含非零 CTS；两路 RTSP（TCP/UDP）完整解码到 null（`ffmpeg -v error` 0 错码、退出码 0），并用 `showinfo` 统计总帧数 ≥20、B 帧 ≥1；
+- 空闲 `BYE` 后 `/api/streams` 清空、模拟器两通道均收到 `bye_received`、`ss` 验证 `19100–19140` 的 UDP 与 TCP 绑定归零；
+- `SIGINT` 优雅退出（网关/模拟器退出码 0、日志无 sanitizer 报错/泄漏），模拟器 `tcp_frames_dropped=0`；
+- `tshark` 抓包逐字段审计：SIP Catalog XML、TCP Passive/UDP INVITE SDP、`ACK`/`BYE`、RTSP 方法/Transport/SDP、HTTP-FLV `?transport=tcp`/`video/x-flv`/`chunked`、RFC 4571 帧（十六进制自检 `2B` 长度 + RTP V=2 PT=96 同 SSRC）。
+
+说明：全量 CTest 与 E2E 分离，验收时单独执行 `ctest --test-dir build --output-on-failure`；`split` 模式受源头背压影响，3 秒内帧数可少于 `normal`，但要求 `tcp_frames_dropped=0` 且 0 错码。
+
+### 5.5 阿里云安全组放行说明
+
+| 用途 | 协议/端口 | 说明 |
+| :--- | :--- | :--- |
+| SIP 信令 | `UDP 5060` | 国标设备 REGISTER / Keepalive / INVITE / BYE |
+| HTTP-FLV 与 API | `TCP 8080` | 浏览器/ffplay 拉流与 `/api/streams` |
+| RTP（UDP 与 TCP Passive 共享端口池） | `UDP 10000–20000` 与 **`TCP 10000–20000`** | v2 新增放行 `TCP 10000–20000`，供 TCP Passive 设备主动连入；与 `rtp_port_min/max` 保持一致 |
+| RTSP 输出 | **`TCP 8554`**（或自定义 `rtsp_port`） | v2 新增；TCP 交织 RTSP 控制与媒体，UDP 客户端另需放行其协商端口 |
+| 环回验收 | 无需放行公网 | `e2e_v2_verify.sh` 仅使用 `127.0.0.1` 隔离端口；公网 TCP Passive/RTSP 实测待安全组放行后单独执行 |
 
 > **安全提示**：`gb_simulator` 通过 `--password` 命令行参数传入密码**仅限本地测试与验收使用**。在生产环境中，切勿通过命令行参数传递明文密码（可能被同机用户通过 `ps` 或 `/proc/<pid>/cmdline` 读取）；网关配置应写入配置文件并限制文件权限（例如 `chmod 600 gateway.toml`）。
 

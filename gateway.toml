@@ -1,4 +1,4 @@
-# gb28181-gateway v1 default configuration
+# gb28181-gateway v2 default configuration
 
 [sip]
 sip_ip = "0.0.0.0"
