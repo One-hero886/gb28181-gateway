@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sip/catalog.h"
 #include "sip/sip_message.h"
 
 #include <cstddef>
@@ -21,6 +22,16 @@ struct DeviceSession {
     uint16_t peer_port{0};
     uint64_t last_seen_ms{0};
     uint64_t register_expires_at_ms{0};
+    bool has_catalog{false};
+    std::vector<ChannelInfo> channels;
+};
+
+struct ResolvedChannel {
+    std::string channel_id;
+    std::string parent_device_id;
+    std::string peer_ip;
+    uint16_t peer_port{0};
+    bool online{false};
 };
 
 struct DeviceManagerConfig {
@@ -69,6 +80,21 @@ public:
     // Purges expired nonces and marks devices offline on earlier of keepalive_timeout_ms or register_expires_at_ms.
     void CheckTimeouts(uint64_t now_ms);
 
+    // Atomically updates channels owned by an online device (capped at kMaxChannelsPerDevice).
+    // On cross-device channel_id collision (including active v1 IPCs), keeps the first-registered owner and logs a warning.
+    // Returns channel_ids that transitioned from playable/ON to OFF or removed (so caller can tear down active streams).
+    std::vector<std::string> UpdateDeviceChannels(const std::string& device_id, std::vector<ChannelInfo> channels);
+
+    // Resolves a playable 20-digit channel_id to its parent device.
+    // Falls back to v1 single-channel device when the device is online and has not reported a Catalog.
+    std::optional<ResolvedChannel> ResolveChannel(const std::string& channel_id) const;
+
+    // Lightweight read-only lookups avoiding copying DeviceSession::channels on hot ticks.
+    bool HasDevice(const std::string& device_id) const;
+    bool MatchesPeer(const std::string& device_id, std::string_view peer_ip, uint16_t peer_port) const;
+    bool FindDevicePeer(const std::string& device_id, std::string& peer_ip_out, uint16_t& peer_port_out) const;
+    std::vector<std::string> ListDeviceIds() const;
+
     std::optional<DeviceSession> FindDevice(const std::string& device_id) const;
     std::vector<DeviceSession> ListDevices() const;
     size_t OnlineCount() const;
@@ -83,11 +109,13 @@ private:
 
     RegisterResult MakeChallengeResult(const std::string& device_id, uint64_t now_ms);
     void PurgeExpiredNonces(uint64_t now_ms);
+    void EraseDeviceChannelIndex(const std::string& device_id);
     void NotifyOffline(const std::vector<std::string>& device_ids);
 
     DeviceManagerConfig config_;
     OfflineCallback on_device_offline_;
     std::unordered_map<std::string, DeviceSession> devices_;
+    std::unordered_map<std::string, std::string> channel_to_device_;
     // Keyed by nonce (not device_id) so UDP retransmits/spoofs cannot clobber in-flight nonces.
     std::unordered_map<std::string, PendingChallenge> pending_nonces_;
     // FIFO insertion order for amortized O(1) expiry & capacity eviction under flood.

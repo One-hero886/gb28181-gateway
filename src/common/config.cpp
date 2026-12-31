@@ -119,6 +119,8 @@ bool LoadConfigFromString(std::string_view content, GatewayConfig& out, std::str
             ok = ParseUint(val, out.keepalive_timeout_ms);
         } else if (key == "nonce_ttl_ms") {
             ok = ParseUint(val, out.nonce_ttl_ms);
+        } else if (key == "catalog_refresh_ms") {
+            ok = ParseUint(val, out.catalog_refresh_ms);
         } else if (key == "rtp_transport") {
             std::string raw_transport;
             ok = ParseStringValue(val, raw_transport);

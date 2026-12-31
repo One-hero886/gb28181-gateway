@@ -19,6 +19,7 @@ struct GatewayConfig {
 
     uint64_t keepalive_timeout_ms{90000};
     uint64_t nonce_ttl_ms{30000};
+    uint64_t catalog_refresh_ms{0};
 
     RtpTransportMode rtp_transport{RtpTransportMode::Udp};
     uint16_t rtp_port_min{10000};

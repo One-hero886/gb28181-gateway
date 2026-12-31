@@ -195,26 +195,35 @@ void TestListDevicesAndStreamsJson() {
     const std::string json = gb28181::BuildStreamsJson(devices, {snap});
     const std::string expected =
         "{\"devices\":["
-        "{\"device_id\":\"34020000001320000001\",\"peer\":\"10.0.0.1:5061\",\"last_seen_ms\":1000},"
-        "{\"device_id\":\"34020000001320000002\",\"peer\":\"10.0.0.2:5062\",\"last_seen_ms\":2000}"
+        "{\"device_id\":\"34020000001320000001\",\"peer\":\"10.0.0.1:5061\",\"last_seen_ms\":1000,\"channels\":[]},"
+        "{\"device_id\":\"34020000001320000002\",\"peer\":\"10.0.0.2:5062\",\"last_seen_ms\":2000,\"channels\":[]}"
         "],\"streams\":["
-        "{\"device_id\":\"34020000001320000001\",\"state\":\"Streaming\",\"transport\":\"udp\",\"rtp_port\":10000,"
+        "{\"device_id\":\"34020000001320000001\",\"channel_id\":\"34020000001320000001\","
+        "\"state\":\"Streaming\",\"transport\":\"udp\",\"rtp_port\":10000,"
         "\"ssrc\":100000001,\"sinks\":2,\"rtp_received\":120,\"rtp_reordered\":3,\"rtp_lost\":1,\"frames\":45}"
         "]}";
     EXPECT_EQ(json, expected);
 
     snap.transport = "tcp_passive";
+    snap.channel_id = "34020000001310000001";
     const std::string json_tcp = gb28181::BuildStreamsJson(devices, {snap});
     EXPECT_TRUE(json_tcp.find("\"transport\":\"tcp_passive\"") != std::string::npos);
+    EXPECT_TRUE(json_tcp.find("\"channel_id\":\"34020000001310000001\"") != std::string::npos);
 
-    // JSON escaping check on quotes / backslashes.
+    // JSON escaping check on quotes / backslashes + GB2312 invalid UTF-8 bytes & 0x7F -> \ufffd (valid RFC 8259 UTF-8).
     gb28181::DeviceSession tricky;
     tricky.device_id = "dev\"\\1";
     tricky.peer_ip = "127.0.0.1";
     tricky.peer_port = 5060;
     tricky.last_seen_ms = 1;
+    // Valid UTF-8 "门" (E9 97 A8) + invalid GB2312 bytes (B4 F3) + DEL (7F)
+    tricky.channels.push_back(gb28181::ChannelInfo{
+        "34020000001310000001",
+        std::string("\xE9\x97\xA8\xB4\xF3\x7F"),
+        "ON"});
     const std::string escaped_json = gb28181::BuildStreamsJson({tricky}, {});
     EXPECT_TRUE(escaped_json.find("\"device_id\":\"dev\\\"\\\\1\"") != std::string::npos);
+    EXPECT_TRUE(escaped_json.find("\"name\":\"\xE9\x97\xA8\\ufffd\\ufffd\\ufffd\"") != std::string::npos);
 }
 
 } // namespace

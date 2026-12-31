@@ -75,6 +75,7 @@ bool GatewayApp::Start(std::string* err) {
     sip_cfg.password = config_.password;
     sip_cfg.keepalive_timeout_ms = config_.keepalive_timeout_ms;
     sip_cfg.nonce_ttl_ms = config_.nonce_ttl_ms;
+    sip_cfg.catalog_refresh_ms = config_.catalog_refresh_ms;
 
     sip_server_ = std::make_unique<SipServer>(loop_, sip_cfg);
     if (!sip_server_->Start()) {

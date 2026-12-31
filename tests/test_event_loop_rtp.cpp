@@ -66,6 +66,24 @@ int main() {
         assert(!after_quit_fired);
     }
 
+    // 1b. Regression: Quit() inside one due timer must re-queue sibling due repeating/one-shot timers for next Run()
+    {
+        EventLoop loop;
+        int sibling_ticks = 0;
+        loop.RunAfter(20, [&]() { loop.Quit(); });
+        loop.RunEvery(20, [&]() {
+            ++sibling_ticks;
+            if (sibling_ticks >= 2) {
+                loop.Quit();
+            }
+        });
+        loop.Run(); // First Run quits on the 20ms one-shot timer; sibling RunEvery(20) MUST NOT be dropped!
+        auto guard = loop.RunAfter(300, [&]() { loop.Quit(); });
+        loop.Run(); // Second Run must receive sibling_ticks >= 2!
+        loop.CancelTimer(guard);
+        assert(sibling_ticks >= 2);
+    }
+
     // 2. EventLoop ModFd (EPOLLOUT toggle), DelFd, and same-batch fd reuse token safety
     {
         EventLoop loop;

@@ -28,6 +28,9 @@ StreamManager::StreamManager(EventLoop& loop,
     sip_server_.SetOnDeviceSuperseded([this](const std::string& device_id) {
         OnDeviceInvalidated(device_id, "Device Superseded");
     });
+    sip_server_.SetOnChannelsInvalidated([this](const std::vector<std::string>& channel_ids) {
+        OnChannelsInvalidated(channel_ids);
+    });
 }
 
 StreamManager::~StreamManager() {
@@ -37,10 +40,11 @@ StreamManager::~StreamManager() {
     sip_server_.SetOnDialogBye(nullptr);
     sip_server_.SetOnDeviceOffline(nullptr);
     sip_server_.SetOnDeviceSuperseded(nullptr);
+    sip_server_.SetOnChannelsInvalidated(nullptr);
 
     auto local_sessions = std::move(sessions_);
     sessions_.clear();
-    call_id_to_device_.clear();
+    call_id_to_channel_.clear();
     for (auto& kv : local_sessions) {
         if (kv.second) {
             kv.second->Close(503, "Gateway Stopping", true);
@@ -48,23 +52,27 @@ StreamManager::~StreamManager() {
     }
 }
 
-bool StreamManager::Subscribe(const std::string& device_id,
+bool StreamManager::Subscribe(const std::string& channel_id,
                               MediaSink* sink,
                               std::optional<RtpTransportMode> transport_override) {
     if (sink == nullptr || stopping_) {
         return false;
     }
 
-    auto existing = sessions_.find(device_id);
+    auto existing = sessions_.find(channel_id);
     if (existing != sessions_.end()) {
         // Coalesce cold-start viewers in Inviting, or reuse Streaming / IdleWait without new port/INVITE.
         existing->second->AddSink(sink);
         return true;
     }
 
-    const auto dev = sip_server_.device_manager().FindDevice(device_id);
-    if (!dev.has_value()) {
-        sink->OnStreamError(404, "Device Not Found");
+    const auto ch = sip_server_.device_manager().ResolveChannel(channel_id);
+    if (!ch.has_value()) {
+        sink->OnStreamError(404, "Channel Not Found");
+        return false;
+    }
+    if (!ch->online) {
+        sink->OnStreamError(404, "Channel Offline");
         return false;
     }
     const RtpTransportMode transport_mode = transport_override.value_or(config_.default_transport);
@@ -97,16 +105,17 @@ bool StreamManager::Subscribe(const std::string& device_id,
             loop_,
             sip_server_,
             port_pool_,
-            device_id,
+            channel_id,
             call_id,
             rtp_port,
             ssrc,
             config_,
-            [this](const std::string& dev_id, int status, const char* reason, bool send_bye) {
-                DestroySession(dev_id, status, reason, send_bye);
+            [this](const std::string& ch_id, int status, const char* reason, bool send_bye) {
+                DestroySession(ch_id, status, reason, send_bye);
             },
             transport_mode,
-            dev->peer_ip);
+            ch->peer_ip,
+            ch->parent_device_id);
 
         if (candidate->Start()) {
             session = std::move(candidate);
@@ -121,17 +130,17 @@ bool StreamManager::Subscribe(const std::string& device_id,
     }
 
     StreamSession* raw = session.get();
-    sessions_.emplace(device_id, std::move(session));
-    call_id_to_device_.emplace(call_id, device_id);
+    sessions_.emplace(channel_id, std::move(session));
+    call_id_to_channel_.emplace(call_id, channel_id);
     raw->AddSink(sink);
     return true;
 }
 
-void StreamManager::Unsubscribe(const std::string& device_id, MediaSink* sink) {
+void StreamManager::Unsubscribe(const std::string& channel_id, MediaSink* sink) {
     if (sink == nullptr) {
         return;
     }
-    auto it = sessions_.find(device_id);
+    auto it = sessions_.find(channel_id);
     if (it != sessions_.end()) {
         it->second->RemoveSink(sink);
     }
@@ -141,8 +150,8 @@ size_t StreamManager::ActiveStreamCount() const {
     return sessions_.size();
 }
 
-std::optional<StreamStatsSnapshot> StreamManager::FindStreamStats(const std::string& device_id) const {
-    auto it = sessions_.find(device_id);
+std::optional<StreamStatsSnapshot> StreamManager::FindStreamStats(const std::string& channel_id) const {
+    auto it = sessions_.find(channel_id);
     if (it == sessions_.end()) {
         return std::nullopt;
     }
@@ -158,11 +167,11 @@ std::vector<StreamStatsSnapshot> StreamManager::ListStreams() const {
     return out;
 }
 
-void StreamManager::DestroySession(const std::string& device_id,
+void StreamManager::DestroySession(const std::string& channel_id,
                                    int error_status,
                                    const char* reason,
                                    bool send_bye) {
-    auto it = sessions_.find(device_id);
+    auto it = sessions_.find(channel_id);
     if (it == sessions_.end()) {
         return;
     }
@@ -171,14 +180,14 @@ void StreamManager::DestroySession(const std::string& device_id,
     std::unique_ptr<StreamSession> session = std::move(it->second);
     const std::string call_id = session->call_id();
     sessions_.erase(it);
-    call_id_to_device_.erase(call_id);
+    call_id_to_channel_.erase(call_id);
 
     session->Close(error_status, reason, send_bye);
 }
 
 void StreamManager::OnInviteOk(const std::string& call_id, const SipDialog& dialog) {
-    auto cid_it = call_id_to_device_.find(call_id);
-    if (cid_it == call_id_to_device_.end()) {
+    auto cid_it = call_id_to_channel_.find(call_id);
+    if (cid_it == call_id_to_channel_.end()) {
         return;
     }
     auto sess_it = sessions_.find(cid_it->second);
@@ -188,26 +197,41 @@ void StreamManager::OnInviteOk(const std::string& call_id, const SipDialog& dial
 }
 
 void StreamManager::OnInviteFailed(const std::string& call_id, int status_code) {
-    auto cid_it = call_id_to_device_.find(call_id);
-    if (cid_it == call_id_to_device_.end()) {
+    auto cid_it = call_id_to_channel_.find(call_id);
+    if (cid_it == call_id_to_channel_.end()) {
         return;
     }
-    const std::string dev_id = cid_it->second;
+    const std::string ch_id = cid_it->second;
     const int http_status = (status_code == 404) ? 404 : 502;
-    DestroySession(dev_id, http_status, "Device Rejected Invite", false);
+    DestroySession(ch_id, http_status, "Device Rejected Invite", false);
 }
 
 void StreamManager::OnDialogBye(const std::string& call_id) {
-    auto cid_it = call_id_to_device_.find(call_id);
-    if (cid_it == call_id_to_device_.end()) {
+    auto cid_it = call_id_to_channel_.find(call_id);
+    if (cid_it == call_id_to_channel_.end()) {
         return;
     }
-    const std::string dev_id = cid_it->second;
-    DestroySession(dev_id, 502, "Device Closed Stream", false);
+    const std::string ch_id = cid_it->second;
+    DestroySession(ch_id, 502, "Device Closed Stream", false);
 }
 
-void StreamManager::OnDeviceInvalidated(const std::string& device_id, const char* reason) {
-    DestroySession(device_id, 503, reason, true);
+void StreamManager::OnDeviceInvalidated(const std::string& parent_device_id, const char* reason) {
+    // ADR-0006: tear down EVERY active child channel stream owned by this parent device atomically.
+    std::vector<std::string> targets;
+    for (const auto& kv : sessions_) {
+        if (kv.second && kv.second->device_id() == parent_device_id) {
+            targets.push_back(kv.first);
+        }
+    }
+    for (const auto& ch_id : targets) {
+        DestroySession(ch_id, 503, reason, true);
+    }
+}
+
+void StreamManager::OnChannelsInvalidated(const std::vector<std::string>& channel_ids) {
+    for (const auto& ch_id : channel_ids) {
+        DestroySession(ch_id, 503, "Channel Offline", true);
+    }
 }
 
 } // namespace gb28181

@@ -39,6 +39,7 @@ struct StreamSessionConfig {
 
 struct StreamStatsSnapshot {
     std::string device_id;
+    std::string channel_id;
     std::string state;
     std::string transport{"udp"};
     uint16_t rtp_port{0};
@@ -52,7 +53,7 @@ struct StreamStatsSnapshot {
 
 class StreamSession {
 public:
-    using CloseRequestCallback = std::function<void(const std::string& device_id,
+    using CloseRequestCallback = std::function<void(const std::string& channel_id,
                                                     int error_status,
                                                     const char* reason,
                                                     bool send_bye)>;
@@ -60,14 +61,15 @@ public:
     StreamSession(EventLoop& loop,
                   SipServer& sip_server,
                   PortPool& port_pool,
-                  std::string device_id,
+                  std::string channel_id,
                   std::string call_id,
                   uint16_t rtp_port,
                   uint32_t ssrc,
                   StreamSessionConfig config,
                   CloseRequestCallback on_close_request,
                   RtpTransportMode transport_mode = RtpTransportMode::Udp,
-                  std::string expected_peer_ip = "");
+                  std::string expected_peer_ip = "",
+                  std::string parent_device_id = "");
     ~StreamSession();
 
     StreamSession(const StreamSession&) = delete;
@@ -87,7 +89,8 @@ public:
     void Close(int error_status, const char* reason, bool send_bye);
 
     StreamState state() const { return state_; }
-    const std::string& device_id() const { return device_id_; }
+    const std::string& device_id() const { return parent_device_id_; }
+    const std::string& channel_id() const { return channel_id_; }
     const std::string& call_id() const { return call_id_; }
     uint16_t rtp_port() const { return rtp_port_; }
     uint32_t ssrc() const { return ssrc_; }
@@ -98,6 +101,7 @@ private:
     void OnRtpPayload(uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len);
     void OnPsVideoFrame(const PsVideoFrame& frame);
     void OnMediaReady();
+    void RequestClose(int error_status, const char* reason, bool send_bye);
     void CancelAllTimers();
     void ArmUpstreamTimer();
     void EnterIdleWait();
@@ -105,7 +109,8 @@ private:
     EventLoop& loop_;
     SipServer& sip_server_;
     PortPool& port_pool_;
-    std::string device_id_;
+    std::string channel_id_;
+    std::string parent_device_id_;
     std::string call_id_;
     uint16_t rtp_port_{0};
     uint32_t ssrc_{0};

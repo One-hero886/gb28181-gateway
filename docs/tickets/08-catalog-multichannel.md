@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately; independent of 07)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 固定 XML 样本单测覆盖多包分片 Catalog（`SumNum=3`：`Num=2` + `Num=1`）、`ON`/`OFF` 状态解析、非法非 20 位 `DeviceID` 忽略与单设备 256 通道上限保护
-- [ ] `SipServer` 在设备注册成功后自动发送 `Catalog` 查询（UDP 丢包有限重传，收到应答即停），收到分片 `MESSAGE(Catalog)` 回 `200 OK` 并原子更新 `DeviceManager` 通道表
-- [ ] 多通道回环测试验证：同一父设备下 2 个通道可并发点播独立分配端口与流会话；`Status=OFF` 通道返回 `404` 不发 `INVITE`；父设备离线/注销/顶替一次性销毁其全部子通道流并归还端口
-- [ ] 无 Catalog 响应的 v1 单通道设备按 `/live/<device_id>.flv` 点播 100% 向下兼容
-- [ ] `GET /api/streams` 输出 `devices[].channels[]` 与 `streams[].channel_id`，`web/index.html` 展示通道列表并支持一键播放（无 `innerHTML` XSS）
-- [ ] 全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过
+- [x] 固定 XML 样本单测覆盖多包分片 Catalog（`SumNum=3`：`Num=2` + `Num=1`）、`ON`/`OFF` 状态解析、非法非 20 位 `DeviceID` 忽略与单设备 256 通道上限保护
+- [x] `SipServer` 在设备注册成功后自动发送 `Catalog` 查询（UDP 丢包有限重传，收到应答即停），收到分片 `MESSAGE(Catalog)` 回 `200 OK` 并原子更新 `DeviceManager` 通道表
+- [x] 多通道回环测试验证：同一父设备下 2 个通道可并发点播独立分配端口与流会话；`Status=OFF` 通道返回 `404` 不发 `INVITE`；父设备离线/注销/顶替一次性销毁其全部子通道流并归还端口
+- [x] 无 Catalog 响应的 v1 单通道设备按 `/live/<device_id>.flv` 点播 100% 向下兼容
+- [x] `GET /api/streams` 输出 `devices[].channels[]` 与 `streams[].channel_id`，`web/index.html` 展示通道列表并支持一键播放（无 `innerHTML` XSS）
+- [x] 全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过

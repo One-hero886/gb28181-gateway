@@ -102,21 +102,27 @@ bool SendAndRecv(gb28181::EventLoop& loop,
         return false;
     }
     bool got = false;
-    std::string raw;
     auto timer_id = loop.RunAfter(timeout_ms, [&]() { loop.Quit(); });
     loop.AddFd(client.fd(), EPOLLIN, [&](uint32_t) {
-        if (client.TryRecv(raw)) {
+        std::string raw;
+        while (client.TryRecv(raw)) {
+            gb28181::SipMessage m;
+            if (!gb28181::ParseSipMessage(raw, m)) continue;
+            // Politely ack server-initiated MESSAGE (Query Catalog) with 200 OK like a v1 IPC.
+            if (m.is_request && m.method == "MESSAGE") {
+                client.SendTo(server_port, gb28181::BuildSipResponse(m, 200, "OK", {}, "", "v1-cat"));
+                continue;
+            }
+            resp_out = std::move(m);
             got = true;
             loop.Quit();
+            break;
         }
     });
     loop.Run();
     loop.DelFd(client.fd());
     loop.CancelTimer(timer_id);
-    if (!got) {
-        return false;
-    }
-    return gb28181::ParseSipMessage(raw, resp_out);
+    return got;
 }
 
 std::string MakeRegisterReq(const std::string& device_id,

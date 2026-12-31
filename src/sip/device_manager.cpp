@@ -3,6 +3,7 @@
 #include "sip/sip_auth.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace gb28181 {
 
@@ -64,7 +65,9 @@ RegisterResult DeviceManager::HandleRegister(const std::string& device_id,
 
     if (requested_expires_sec == 0) {
         RegisterResult res{200, "", 0, false};
-        if (devices_.erase(device_id) > 0) {
+        if (devices_.find(device_id) != devices_.end()) {
+            EraseDeviceChannelIndex(device_id);
+            devices_.erase(device_id);
             res.unregistered = true;
             NotifyOffline({device_id});
         }
@@ -72,20 +75,30 @@ RegisterResult DeviceManager::HandleRegister(const std::string& device_id,
     }
 
     const uint32_t granted = std::min(requested_expires_sec, config_.max_register_expires_sec);
+    const uint64_t expires_at_ms = now_ms + static_cast<uint64_t>(granted) * 1000ULL;
     bool superseded = false;
     auto existing = devices_.find(device_id);
-    if (existing != devices_.end() &&
-        (existing->second.peer_ip != peer_ip || existing->second.peer_port != peer_port)) {
-        superseded = true;
+    if (existing != devices_.end()) {
+        if (existing->second.peer_ip != peer_ip || existing->second.peer_port != peer_port) {
+            superseded = true;
+            EraseDeviceChannelIndex(device_id);
+            existing->second.peer_ip = peer_ip;
+            existing->second.peer_port = peer_port;
+            existing->second.has_catalog = false;
+            existing->second.channels.clear();
+        }
+        // Same-peer lease renewal preserves existing Catalog channels.
+        existing->second.last_seen_ms = now_ms;
+        existing->second.register_expires_at_ms = expires_at_ms;
+    } else {
+        DeviceSession session;
+        session.device_id = device_id;
+        session.peer_ip = peer_ip;
+        session.peer_port = peer_port;
+        session.last_seen_ms = now_ms;
+        session.register_expires_at_ms = expires_at_ms;
+        devices_.emplace(device_id, std::move(session));
     }
-
-    DeviceSession session;
-    session.device_id = device_id;
-    session.peer_ip = peer_ip;
-    session.peer_port = peer_port;
-    session.last_seen_ms = now_ms;
-    session.register_expires_at_ms = now_ms + static_cast<uint64_t>(granted) * 1000ULL;
-    devices_[device_id] = std::move(session);
 
     return RegisterResult{200, "", granted, false, superseded};
 }
@@ -128,11 +141,185 @@ void DeviceManager::CheckTimeouts(uint64_t now_ms) {
     }
 
     for (const auto& id : expired_ids) {
+        EraseDeviceChannelIndex(id);
         devices_.erase(id);
     }
 
     if (!expired_ids.empty()) {
         NotifyOffline(expired_ids);
+    }
+}
+
+std::vector<std::string> DeviceManager::UpdateDeviceChannels(const std::string& device_id,
+                                                             std::vector<ChannelInfo> channels) {
+    auto dev_it = devices_.find(device_id);
+    if (dev_it == devices_.end()) {
+        return {};
+    }
+
+    // Snapshot previously playable channel IDs (including v1 self-fallback before first Catalog).
+    std::vector<std::string> prev_playable;
+    if (!dev_it->second.has_catalog) {
+        prev_playable.push_back(device_id);
+    } else {
+        for (const auto& ch : dev_it->second.channels) {
+            if (ch.status != "OFF") {
+                prev_playable.push_back(ch.channel_id);
+            }
+        }
+    }
+
+    EraseDeviceChannelIndex(device_id);
+
+    // Deduplicate valid 20-digit channels and cap at kMaxChannelsPerDevice.
+    std::unordered_map<std::string, ChannelInfo> dedup;
+    dedup.reserve(std::min(channels.size(), kMaxChannelsPerDevice));
+    for (auto& ch : channels) {
+        if (!IsValidDeviceId(ch.channel_id)) {
+            continue;
+        }
+        if (ch.name.size() > kMaxChannelNameBytes) {
+            size_t cut = kMaxChannelNameBytes;
+            while (cut > 0 && (static_cast<unsigned char>(ch.name[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            ch.name.resize(cut > 0 ? cut : kMaxChannelNameBytes);
+        }
+        auto existing = dedup.find(ch.channel_id);
+        if (existing != dedup.end()) {
+            existing->second = std::move(ch);
+        } else if (dedup.size() < kMaxChannelsPerDevice) {
+            dedup.emplace(ch.channel_id, std::move(ch));
+        }
+    }
+
+    std::vector<ChannelInfo> sorted;
+    sorted.reserve(dedup.size());
+    for (auto& kv : dedup) {
+        sorted.push_back(std::move(kv.second));
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const ChannelInfo& a, const ChannelInfo& b) {
+        return a.channel_id < b.channel_id;
+    });
+
+    std::vector<ChannelInfo> owned;
+    std::unordered_map<std::string, bool> new_playable;
+    owned.reserve(sorted.size());
+    for (auto& ch : sorted) {
+        auto owner_it = channel_to_device_.find(ch.channel_id);
+        if (owner_it != channel_to_device_.end() && owner_it->second != device_id) {
+            std::fprintf(stderr,
+                         "level=warn event=channel_id_collision channel_id=%s owner_device_id=%s ignored_device_id=%s\n",
+                         ch.channel_id.c_str(),
+                         owner_it->second.c_str(),
+                         device_id.c_str());
+            std::fflush(stderr);
+            continue;
+        }
+        // Protect first-registered v1 single-channel IPCs (not in channel_to_device_) from being hijacked.
+        auto v1_it = devices_.find(ch.channel_id);
+        if (v1_it != devices_.end() && v1_it->first != device_id && !v1_it->second.has_catalog) {
+            std::fprintf(stderr,
+                         "level=warn event=channel_id_collision channel_id=%s owner_device_id=%s ignored_device_id=%s\n",
+                         ch.channel_id.c_str(),
+                         v1_it->first.c_str(),
+                         device_id.c_str());
+            std::fflush(stderr);
+            continue;
+        }
+        channel_to_device_[ch.channel_id] = device_id;
+        if (ch.status != "OFF") {
+            new_playable.emplace(ch.channel_id, true);
+        }
+        owned.push_back(std::move(ch));
+    }
+
+    dev_it->second.has_catalog = true;
+    dev_it->second.channels = std::move(owned);
+
+    std::vector<std::string> invalidated;
+    for (const auto& ch_id : prev_playable) {
+        if (new_playable.find(ch_id) == new_playable.end()) {
+            invalidated.push_back(ch_id);
+        }
+    }
+    return invalidated;
+}
+
+bool DeviceManager::HasDevice(const std::string& device_id) const {
+    return devices_.find(device_id) != devices_.end();
+}
+
+bool DeviceManager::MatchesPeer(const std::string& device_id,
+                                std::string_view peer_ip,
+                                uint16_t peer_port) const {
+    auto it = devices_.find(device_id);
+    return it != devices_.end() && it->second.peer_ip == peer_ip && it->second.peer_port == peer_port;
+}
+
+bool DeviceManager::FindDevicePeer(const std::string& device_id,
+                                   std::string& peer_ip_out,
+                                   uint16_t& peer_port_out) const {
+    auto it = devices_.find(device_id);
+    if (it == devices_.end()) {
+        return false;
+    }
+    peer_ip_out = it->second.peer_ip;
+    peer_port_out = it->second.peer_port;
+    return true;
+}
+
+std::vector<std::string> DeviceManager::ListDeviceIds() const {
+    std::vector<std::string> ids;
+    ids.reserve(devices_.size());
+    for (const auto& kv : devices_) {
+        ids.push_back(kv.first);
+    }
+    return ids;
+}
+
+std::optional<ResolvedChannel> DeviceManager::ResolveChannel(const std::string& channel_id) const {
+    if (!IsValidDeviceId(channel_id)) {
+        return std::nullopt;
+    }
+
+    auto ch_it = channel_to_device_.find(channel_id);
+    if (ch_it != channel_to_device_.end()) {
+        auto dev_it = devices_.find(ch_it->second);
+        if (dev_it == devices_.end()) {
+            return std::nullopt;
+        }
+        const DeviceSession& dev = dev_it->second;
+        bool online = false;
+        for (const auto& ch : dev.channels) {
+            if (ch.channel_id == channel_id) {
+                online = (ch.status != "OFF");
+                break;
+            }
+        }
+        return ResolvedChannel{channel_id, dev.device_id, dev.peer_ip, dev.peer_port, online};
+    }
+
+    // Backward-compatible v1 single-channel fallback: online device that has not reported a Catalog.
+    auto dev_it = devices_.find(channel_id);
+    if (dev_it != devices_.end() && !dev_it->second.has_catalog) {
+        const DeviceSession& dev = dev_it->second;
+        return ResolvedChannel{channel_id, dev.device_id, dev.peer_ip, dev.peer_port, true};
+    }
+
+    return std::nullopt;
+}
+
+void DeviceManager::EraseDeviceChannelIndex(const std::string& device_id) {
+    auto dev_it = devices_.find(device_id);
+    if (dev_it == devices_.end()) {
+        return;
+    }
+    for (const auto& ch : dev_it->second.channels) {
+        auto idx_it = channel_to_device_.find(ch.channel_id);
+        if (idx_it != channel_to_device_.end() && idx_it->second == device_id) {
+            channel_to_device_.erase(idx_it);
+        }
     }
 }
 

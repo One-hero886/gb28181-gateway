@@ -128,13 +128,15 @@ SipServer::SipServer(EventLoop& loop,
       config_(std::move(config)),
       device_manager_(MakeDeviceManagerConfig(config_),
                       [this](const std::string& device_id) {
+                          ClearDeviceCatalogState(device_id);
                           if (on_device_offline_) {
                               DeviceManager::OfflineCallback cb = on_device_offline_;
                               cb(device_id);
                           }
                       }),
       recv_buf_(kMaxSipMessageBytes + 1),
-      on_device_offline_(std::move(on_device_offline)) {}
+      on_device_offline_(std::move(on_device_offline)),
+      catalog_assembler_(config_.catalog_assembly_timeout_ms) {}
 
 SipServer::~SipServer() {
     if (destroyed_flag_ != nullptr) {
@@ -195,7 +197,7 @@ bool SipServer::Start() {
 
     const uint64_t check_interval = std::max<uint64_t>(config_.timeout_check_interval_ms, 10);
     timeout_timer_id_ = loop_.RunEvery(check_interval, [this]() {
-        device_manager_.CheckTimeouts(EventLoop::NowMs());
+        OnMaintenanceTick();
     });
     return true;
 }
@@ -205,6 +207,15 @@ void SipServer::Stop() {
         CancelDialogTimer(kv.second);
     }
     dialogs_.clear();
+    for (auto& kv : pending_catalog_queries_) {
+        if (kv.second.retry_timer_id != 0) {
+            loop_.CancelTimer(kv.second.retry_timer_id);
+            kv.second.retry_timer_id = 0;
+        }
+    }
+    pending_catalog_queries_.clear();
+    last_catalog_query_ms_.clear();
+    catalog_assembler_ = CatalogAssembler(config_.catalog_assembly_timeout_ms);
     if (timeout_timer_id_ != 0) {
         loop_.CancelTimer(timeout_timer_id_);
         timeout_timer_id_ = 0;
@@ -237,7 +248,69 @@ void SipServer::SetOnDeviceSuperseded(DeviceSupersededCallback cb) {
     on_device_superseded_ = std::move(cb);
 }
 
-bool SipServer::SendInvite(const std::string& device_id,
+void SipServer::SetOnChannelsInvalidated(ChannelsInvalidatedCallback cb) {
+    on_channels_invalidated_ = std::move(cb);
+}
+
+bool SipServer::SendCatalogQuery(const std::string& device_id) {
+    if (fd_ < 0 || !IsValidDeviceId(device_id)) {
+        return false;
+    }
+    std::string peer_ip;
+    uint16_t peer_port = 0;
+    if (!device_manager_.FindDevicePeer(device_id, peer_ip, peer_port)) {
+        return false;
+    }
+
+    CancelCatalogQuery(device_id);
+    // Allow fixed-SN cameras (e.g., always replying <SN>1</SN>) to refresh cleanly on new queries.
+    catalog_assembler_.ResetCompletedSn(device_id);
+
+    if (next_catalog_sn_ == 0) {
+        next_catalog_sn_ = 1;
+    }
+    const uint32_t sn = next_catalog_sn_++;
+    const std::string call_id = "gw-cat-" + std::to_string(next_catalog_call_seq_++);
+    const std::string branch = NextBranch();
+    const std::string from_tag = NextTag();
+    const std::string req_uri = "sip:" + device_id + "@" + peer_ip + ":" + std::to_string(peer_port);
+    const std::string xml = BuildCatalogQueryXml(device_id, sn);
+
+    const std::vector<std::pair<std::string, std::string>> headers = {
+        {"Via", "SIP/2.0/UDP " + config_.public_ip + ":" + std::to_string(local_port_) +
+                    ";rport;branch=" + branch},
+        {"From", "<sip:" + config_.server_id + "@" + config_.realm + ">;tag=" + from_tag},
+        {"To", "<sip:" + device_id + "@" + config_.realm + ">"},
+        {"Call-ID", call_id},
+        {"CSeq", "1 MESSAGE"},
+        {"Content-Type", "Application/MANSCDP+xml"},
+        {"Max-Forwards", "70"},
+    };
+    const std::string raw = BuildSipRequest("MESSAGE", req_uri, headers, xml);
+    if (!SendRaw(peer_ip, peer_port, raw)) {
+        return false;
+    }
+
+    last_catalog_query_ms_[device_id] = EventLoop::NowMs();
+
+    if (config_.catalog_query_max_retries > 0) {
+        PendingCatalogQuery q;
+        q.peer_ip = std::move(peer_ip);
+        q.peer_port = peer_port;
+        q.call_id = call_id;
+        q.branch = branch;
+        q.from_tag = from_tag;
+        q.raw_message = raw;
+        q.sn = sn;
+        q.retries_sent = 0;
+        q.retry_interval_ms = (config_.catalog_query_retry_ms > 0) ? config_.catalog_query_retry_ms : 2000;
+        pending_catalog_queries_.emplace(device_id, std::move(q));
+        ScheduleCatalogQueryRetry(device_id);
+    }
+    return true;
+}
+
+bool SipServer::SendInvite(const std::string& channel_id,
                            uint16_t rtp_port,
                            uint32_t ssrc,
                            const std::string& call_id,
@@ -253,24 +326,25 @@ bool SipServer::SendInvite(const std::string& device_id,
         return existing->second.dialog.invite_cseq == cseq;
     }
 
-    const auto dev = device_manager_.FindDevice(device_id);
-    if (!dev) {
+    const auto ch = device_manager_.ResolveChannel(channel_id);
+    if (!ch || !ch->online) {
         return false;
     }
 
     const std::string branch = NextBranch();
     const std::string from_tag = NextTag();
-    const std::string remote_uri = "sip:" + device_id + "@" + dev->peer_ip + ":" + std::to_string(dev->peer_port);
-    const std::string sdp = BuildGbInviteSdp(config_.server_id, device_id, config_.public_ip, rtp_port, ssrc, transport);
-    const std::string subject = device_id + ":" + FormatGbSsrc(ssrc) + "," + config_.server_id + ":0";
+    const std::string remote_uri = "sip:" + channel_id + "@" + ch->peer_ip + ":" + std::to_string(ch->peer_port);
+    const std::string sdp = BuildGbInviteSdp(config_.server_id, channel_id, config_.public_ip, rtp_port, ssrc, transport);
+    const std::string subject = channel_id + ":" + FormatGbSsrc(ssrc) + "," + config_.server_id + ":0";
 
     SipDialog dialog;
     dialog.call_id = call_id;
-    dialog.device_id = device_id;
+    dialog.device_id = ch->parent_device_id;
+    dialog.channel_id = channel_id;
     dialog.from_tag = from_tag;
     dialog.remote_uri = remote_uri;
-    dialog.peer_ip = dev->peer_ip;
-    dialog.peer_port = dev->peer_port;
+    dialog.peer_ip = ch->peer_ip;
+    dialog.peer_port = ch->peer_port;
     dialog.invite_cseq = cseq;
     dialog.next_cseq = cseq + 1;
     dialog.ssrc = ssrc;
@@ -284,7 +358,7 @@ bool SipServer::SendInvite(const std::string& device_id,
     headers.emplace_back("Content-Type", "APPLICATION/SDP");
     const std::string raw_invite = BuildSipRequest("INVITE", remote_uri, headers, sdp);
 
-    if (!SendRaw(dev->peer_ip, dev->peer_port, raw_invite)) {
+    if (!SendRaw(ch->peer_ip, ch->peer_port, raw_invite)) {
         return false;
     }
 
@@ -448,6 +522,7 @@ void SipServer::HandleRegister(const SipMessage& msg,
     }
 
     const auto auth_opt = msg.GetHeader("authorization");
+    const bool was_online = device_manager_.HasDevice(*device_id);
 
     // Save stack pointer before callback-capable call in case Expires=0 offline callback destroys SipServer.
     bool* flag = destroyed_flag_;
@@ -475,9 +550,20 @@ void SipServer::HandleRegister(const SipMessage& msg,
         extra.emplace_back("Expires", std::to_string(res.granted_expires));
         SendResponse(peer, msg, 200, "OK", extra);
 
-        if (res.superseded && on_device_superseded_) {
-            DeviceSupersededCallback cb = on_device_superseded_;
-            cb(*device_id);
+        if (res.superseded) {
+            ClearDeviceCatalogState(*device_id);
+            if (on_device_superseded_) {
+                DeviceSupersededCallback cb = on_device_superseded_;
+                cb(*device_id);
+                if (flag != nullptr && *flag) {
+                    return;
+                }
+            }
+        }
+
+        // ADR-0006: automatically query Catalog on initial registration or peer takeover.
+        if (res.granted_expires > 0 && (!was_online || res.superseded)) {
+            SendCatalogQuery(*device_id);
         }
     }
 }
@@ -501,7 +587,37 @@ void SipServer::HandleMessage(const SipMessage& msg,
         return;
     }
 
-    // Non-Keepalive MESSAGE (e.g., Catalog, Alarm) replies 200 OK without altering online state.
+    if (IsCatalogResponseXml(msg.body)) {
+        CatalogResponsePacket pkt;
+        if (!ParseCatalogResponseXml(msg.body, pkt)) {
+            SendResponse(peer, msg, 400, "Bad Request");
+            return;
+        }
+        // Reject spoofed or superseded-peer Catalog responses with 403 Forbidden.
+        if (!device_manager_.MatchesPeer(pkt.device_id, peer_ip, peer_port)) {
+            SendResponse(peer, msg, 403, "Forbidden");
+            return;
+        }
+
+        SendResponse(peer, msg, 200, "OK");
+
+        auto q_it = pending_catalog_queries_.find(pkt.device_id);
+        if (q_it != pending_catalog_queries_.end() && q_it->second.sn == pkt.sn) {
+            CancelCatalogQuery(pkt.device_id);
+        }
+
+        const auto commit = catalog_assembler_.AddPacket(pkt, EventLoop::NowMs());
+        if (commit.has_value()) {
+            const auto invalidated = device_manager_.UpdateDeviceChannels(commit->device_id, commit->channels);
+            if (!invalidated.empty() && on_channels_invalidated_) {
+                ChannelsInvalidatedCallback cb = on_channels_invalidated_;
+                cb(invalidated);
+            }
+        }
+        return;
+    }
+
+    // Other non-Keepalive MESSAGE (e.g., Catalog Notify, Alarm) replies 200 OK without altering online state.
     SendResponse(peer, msg, 200, "OK");
 }
 
@@ -555,7 +671,32 @@ void SipServer::HandleResponse(const SipMessage& msg,
 
     uint32_t cseq_num = 0;
     std::string cseq_method;
-    if (!ParseCSeq(*cseq_opt, cseq_num, cseq_method) || cseq_method != "INVITE") {
+    if (!ParseCSeq(*cseq_opt, cseq_num, cseq_method)) {
+        return;
+    }
+
+    if (cseq_method == "MESSAGE") {
+        if (msg.status_code < 200 || cseq_num != 1) {
+            return;
+        }
+        const auto via_branch = ExtractHeaderParam(msg.GetHeader("via").value_or(""), "branch");
+        const auto from_tag = ExtractHeaderParam(msg.GetHeader("from").value_or(""), "tag");
+        for (auto it = pending_catalog_queries_.begin(); it != pending_catalog_queries_.end(); ++it) {
+            const auto& q = it->second;
+            if (q.call_id == *call_id_opt &&
+                q.peer_ip == peer_ip &&
+                q.peer_port == peer_port &&
+                via_branch && *via_branch == q.branch &&
+                from_tag && *from_tag == q.from_tag) {
+                const std::string dev_id = it->first;
+                CancelCatalogQuery(dev_id);
+                break;
+            }
+        }
+        return;
+    }
+
+    if (cseq_method != "INVITE") {
         return;
     }
 
@@ -644,6 +785,113 @@ void SipServer::HandleResponse(const SipMessage& msg,
     }
 }
 
+void SipServer::OnMaintenanceTick() {
+    bool destroyed = false;
+    bool* prev_flag = destroyed_flag_;
+    destroyed_flag_ = &destroyed;
+
+    const uint64_t now_ms = EventLoop::NowMs();
+    device_manager_.CheckTimeouts(now_ms);
+    if (destroyed) {
+        if (prev_flag != nullptr) {
+            *prev_flag = true;
+        }
+        return;
+    }
+
+    // Timeout fallback: commit partial Catalog fragments for still-online devices.
+    const auto timed_out = catalog_assembler_.CollectTimedOut(now_ms);
+    for (const auto& commit : timed_out) {
+        if (device_manager_.HasDevice(commit.device_id)) {
+            const auto invalidated = device_manager_.UpdateDeviceChannels(commit.device_id, commit.channels);
+            if (!invalidated.empty() && on_channels_invalidated_) {
+                ChannelsInvalidatedCallback cb = on_channels_invalidated_;
+                cb(invalidated);
+                if (destroyed) {
+                    if (prev_flag != nullptr) {
+                        *prev_flag = true;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    destroyed_flag_ = prev_flag;
+
+    // Optional periodic Catalog refresh (uses lightweight ListDeviceIds without copying channel vectors).
+    if (config_.catalog_refresh_ms > 0) {
+        const auto device_ids = device_manager_.ListDeviceIds();
+        for (const auto& dev_id : device_ids) {
+            if (pending_catalog_queries_.find(dev_id) != pending_catalog_queries_.end()) {
+                continue;
+            }
+            const auto last_it = last_catalog_query_ms_.find(dev_id);
+            if (last_it == last_catalog_query_ms_.end() ||
+                (now_ms >= last_it->second && (now_ms - last_it->second) >= config_.catalog_refresh_ms)) {
+                SendCatalogQuery(dev_id);
+            }
+        }
+    }
+}
+
+void SipServer::ScheduleCatalogQueryRetry(const std::string& device_id) {
+    auto it = pending_catalog_queries_.find(device_id);
+    if (it == pending_catalog_queries_.end()) {
+        return;
+    }
+    if (it->second.retry_timer_id != 0) {
+        loop_.CancelTimer(it->second.retry_timer_id);
+        it->second.retry_timer_id = 0;
+    }
+    const uint64_t delay = it->second.retry_interval_ms;
+    it->second.retry_timer_id = loop_.RunAfter(delay, [this, device_id]() {
+        OnCatalogQueryRetry(device_id);
+    });
+}
+
+void SipServer::OnCatalogQueryRetry(const std::string& device_id) {
+    auto it = pending_catalog_queries_.find(device_id);
+    if (it == pending_catalog_queries_.end()) {
+        return;
+    }
+    PendingCatalogQuery& q = it->second;
+    q.retry_timer_id = 0;
+
+    if (fd_ < 0 || !device_manager_.MatchesPeer(device_id, q.peer_ip, q.peer_port) ||
+        q.retries_sent >= config_.catalog_query_max_retries) {
+        pending_catalog_queries_.erase(it);
+        return;
+    }
+
+    SendRaw(q.peer_ip, q.peer_port, q.raw_message);
+    ++q.retries_sent;
+    if (q.retries_sent >= config_.catalog_query_max_retries) {
+        pending_catalog_queries_.erase(it);
+        return;
+    }
+    // Fixed interval per CONTEXT.md §4 (default 2s, 2 retries).
+    ScheduleCatalogQueryRetry(device_id);
+}
+
+void SipServer::CancelCatalogQuery(const std::string& device_id) {
+    auto it = pending_catalog_queries_.find(device_id);
+    if (it == pending_catalog_queries_.end()) {
+        return;
+    }
+    if (it->second.retry_timer_id != 0) {
+        loop_.CancelTimer(it->second.retry_timer_id);
+        it->second.retry_timer_id = 0;
+    }
+    pending_catalog_queries_.erase(it);
+}
+
+void SipServer::ClearDeviceCatalogState(const std::string& device_id) {
+    CancelCatalogQuery(device_id);
+    last_catalog_query_ms_.erase(device_id);
+    catalog_assembler_.ClearDevice(device_id);
+}
+
 void SipServer::ScheduleInviteRetransmit(const std::string& call_id) {
     auto it = dialogs_.find(call_id);
     if (it == dialogs_.end()) {
@@ -706,7 +954,8 @@ std::vector<std::pair<std::string, std::string>> SipServer::BuildDialogHeaders(
     if (!to_header_override.empty()) {
         to_hdr.assign(to_header_override);
     } else {
-        to_hdr = "<sip:" + dialog.device_id + "@" + config_.realm + ">";
+        const std::string& target_id = dialog.channel_id.empty() ? dialog.device_id : dialog.channel_id;
+        to_hdr = "<sip:" + target_id + "@" + config_.realm + ">";
         if (!dialog.to_tag.empty()) {
             to_hdr += ";tag=" + dialog.to_tag;
         }

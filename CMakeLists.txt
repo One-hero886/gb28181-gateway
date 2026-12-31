@@ -48,6 +48,7 @@ add_library(gw_sip STATIC
     src/sip/sip_message.cpp
     src/sip/sip_auth.cpp
     src/sip/sdp.cpp
+    src/sip/catalog.cpp
     src/sip/device_manager.cpp
     src/sip/sip_server.cpp
 )
@@ -170,3 +171,15 @@ add_test(NAME rtp_tcp_passive COMMAND test_rtp_tcp_passive)
 add_executable(test_tcp_passive_e2e tests/test_tcp_passive_e2e.cpp)
 target_link_libraries(test_tcp_passive_e2e PRIVATE gw_app gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
 add_test(NAME tcp_passive_e2e COMMAND test_tcp_passive_e2e)
+
+add_executable(test_catalog_codec tests/test_catalog_codec.cpp)
+target_link_libraries(test_catalog_codec PRIVATE gw_sip gw_common)
+add_test(NAME catalog_codec COMMAND test_catalog_codec)
+
+add_executable(test_sip_catalog tests/test_sip_catalog.cpp)
+target_link_libraries(test_sip_catalog PRIVATE gw_sip gw_common gw_reactor)
+add_test(NAME sip_catalog COMMAND test_sip_catalog)
+
+add_executable(test_catalog_multichannel_e2e tests/test_catalog_multichannel_e2e.cpp)
+target_link_libraries(test_catalog_multichannel_e2e PRIVATE gw_app gw_http_flv gw_media gw_sip gw_rtp gw_demux gw_reactor)
+add_test(NAME catalog_multichannel_e2e COMMAND test_catalog_multichannel_e2e)

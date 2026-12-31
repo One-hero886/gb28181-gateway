@@ -149,10 +149,16 @@ void EventLoop::OnTimerReadable() {
         }
     }
 
-    for (TimerId id : due) {
-        if (!running_) break;
+    for (size_t idx = 0; idx < due.size(); ++idx) {
+        const TimerId id = due[idx];
         auto it = timers_.find(id);
         if (it == timers_.end()) continue;
+        if (!running_) {
+            // Re-queue remaining due timers so Quit() inside an earlier callback never drops repeating/one-shot timers.
+            it->second.sched_it = schedule_.emplace(it->second.deadline_ms, id);
+            it->second.in_schedule = true;
+            continue;
+        }
         auto cb = it->second.cb;
         const uint64_t interval = it->second.interval_ms;
 

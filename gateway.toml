@@ -10,6 +10,8 @@ public_ip = "127.0.0.1"
 password = "12345678"
 keepalive_timeout_ms = 90000
 nonce_ttl_ms = 30000
+# 0 disables periodic Catalog refresh (Catalog is still queried automatically on REGISTER 200 OK).
+catalog_refresh_ms = 0
 
 [rtp]
 # "udp" (default) or "tcp_passive" (RFC 4571 passive listen; requires TCP port range open in firewall)

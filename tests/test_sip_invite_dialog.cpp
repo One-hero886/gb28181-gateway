@@ -131,7 +131,15 @@ bool RegisterDevice(gb28181::EventLoop& loop,
         return false;
     }
     gb28181::SipMessage resp;
-    return RecvOneSip(loop, cam, resp) && resp.status_code == 200;
+    if (!RecvOneSip(loop, cam, resp) || resp.status_code != 200) {
+        return false;
+    }
+    // Ack server's automatic MESSAGE (Query Catalog) so v1 INVITE tests start with a clean UDP socket.
+    gb28181::SipMessage cat;
+    if (RecvOneSip(loop, cam, cat, 100) && cat.is_request && cat.method == "MESSAGE") {
+        cam.SendTo(server_port, gb28181::BuildSipResponse(cat, 200, "OK", {}, "", "v1-cat"));
+    }
+    return true;
 }
 
 // 1. Spec A3: GB28181 SDP formatting/parsing + 10-digit decimal y= <-> uint32_t SSRC

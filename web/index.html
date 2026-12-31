@@ -10,7 +10,11 @@
     .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
     input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #f9fafb; }
     button { cursor: pointer; background: #2563eb; border-color: #2563eb; }
+    button:disabled { cursor: not-allowed; background: #374151; border-color: #4b5563; color: #9ca3af; }
     button.secondary { background: #374151; border-color: #4b5563; }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    .badge-on { background: #065f46; color: #d1fae5; }
+    .badge-off { background: #7f1d1d; color: #fee2e2; }
     video { width: 100%; max-width: 960px; background: #000; border: 1px solid #374151; border-radius: 8px; }
     pre { background: #1f2937; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 13px; }
     table { border-collapse: collapse; width: 100%; max-width: 960px; margin-bottom: 16px; }
@@ -21,8 +25,8 @@
 <body>
   <h1>GB/T 28181 流媒体网关 — HTTP-FLV 实时预览</h1>
   <div class="row">
-    <input id="deviceId" type="text" size="24" placeholder="20 位国标 DeviceID" value="34020000001320000001" />
-    <button onclick="playDevice()">播放</button>
+    <input id="channelId" type="text" size="24" placeholder="20 位国标 ChannelID / DeviceID" value="34020000001320000001" />
+    <button onclick="playChannel()">播放</button>
     <button class="secondary" onclick="stopPlayer()">停止</button>
     <button class="secondary" onclick="refreshStatus()">刷新状态</button>
     <span id="status">就绪</span>
@@ -30,10 +34,10 @@
 
   <video id="video" controls autoplay muted playsinline></video>
 
-  <h2>在线设备</h2>
+  <h2>在线设备与通道</h2>
   <table>
-    <thead><tr><th>DeviceID</th><th>Peer</th><th>Last Seen (ms)</th><th>操作</th></tr></thead>
-    <tbody id="devicesBody"><tr><td colspan="4">加载中...</td></tr></tbody>
+    <thead><tr><th>DeviceID</th><th>ChannelID</th><th>名称 / 状态</th><th>Peer</th><th>操作</th></tr></thead>
+    <tbody id="devicesBody"><tr><td colspan="5">加载中...</td></tr></tbody>
   </table>
 
   <h2>活跃流状态（/api/streams）</h2>
@@ -57,13 +61,13 @@
       }
     }
 
-    function playDevice(idOverride) {
-      const id = (idOverride || document.getElementById('deviceId').value || '').trim();
+    function playChannel(idOverride) {
+      const id = (idOverride || document.getElementById('channelId').value || '').trim();
       if (!/^\d{20}$/.test(id)) {
-        setStatus('DeviceID 必须是 20 位数字');
+        setStatus('ChannelID / DeviceID 必须是 20 位数字');
         return;
       }
-      document.getElementById('deviceId').value = id;
+      document.getElementById('channelId').value = id;
       stopPlayer();
       if (typeof flvjs === 'undefined' || !flvjs.isSupported()) {
         setStatus('flv.js 未加载或浏览器不支持 MSE');
@@ -87,26 +91,49 @@
         if (!data.devices || data.devices.length === 0) {
           const tr = document.createElement('tr');
           const td = document.createElement('td');
-          td.colSpan = 4;
+          td.colSpan = 5;
           td.textContent = '暂无在线设备';
           tr.appendChild(td);
           tbody.replaceChildren(tr);
         } else {
-          const rows = data.devices.map(function(d) {
-            const tr = document.createElement('tr');
-            const tdId = document.createElement('td');
-            tdId.textContent = String(d.device_id || '');
-            const tdPeer = document.createElement('td');
-            tdPeer.textContent = String(d.peer || '');
-            const tdSeen = document.createElement('td');
-            tdSeen.textContent = String(d.last_seen_ms ?? '');
-            const tdAct = document.createElement('td');
-            const btn = document.createElement('button');
-            btn.textContent = '播放';
-            btn.addEventListener('click', function() { playDevice(String(d.device_id || '')); });
-            tdAct.appendChild(btn);
-            tr.append(tdId, tdPeer, tdSeen, tdAct);
-            return tr;
+          const rows = [];
+          data.devices.forEach(function(d) {
+            const devId = String(d.device_id || '');
+            const peer = String(d.peer || '');
+            const list = (Array.isArray(d.channels) && d.channels.length > 0)
+              ? d.channels
+              : [{ channel_id: devId, name: '(单通道)', status: 'ON' }];
+            list.forEach(function(ch) {
+              const chId = String(ch.channel_id || '');
+              const chName = String(ch.name || '');
+              const chStatus = String(ch.status || 'ON');
+              const isOff = chStatus.toUpperCase() === 'OFF';
+              const tr = document.createElement('tr');
+              const tdDev = document.createElement('td');
+              tdDev.textContent = devId;
+              const tdCh = document.createElement('td');
+              tdCh.textContent = chId;
+              const tdName = document.createElement('td');
+              if (chName) {
+                tdName.appendChild(document.createTextNode(chName + ' '));
+              }
+              const badge = document.createElement('span');
+              badge.className = isOff ? 'badge badge-off' : 'badge badge-on';
+              badge.textContent = chStatus;
+              tdName.appendChild(badge);
+              const tdPeer = document.createElement('td');
+              tdPeer.textContent = peer;
+              const tdAct = document.createElement('td');
+              const btn = document.createElement('button');
+              btn.textContent = isOff ? '离线' : '播放';
+              btn.disabled = isOff;
+              if (!isOff) {
+                btn.addEventListener('click', function() { playChannel(chId); });
+              }
+              tdAct.appendChild(btn);
+              tr.append(tdDev, tdCh, tdName, tdPeer, tdAct);
+              rows.push(tr);
+            });
           });
           tbody.replaceChildren.apply(tbody, rows);
         }

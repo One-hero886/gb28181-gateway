@@ -31,11 +31,16 @@ struct SipServerConfig {
     size_t max_packets_per_tick{256};
     uint64_t invite_t1_ms{500};      // RFC 3261 Timer A initial retransmit interval
     uint64_t invite_max_t1_ms{4000}; // Cap for Timer A exponential backoff
+    uint64_t catalog_refresh_ms{0};    // 0 disables periodic Catalog refresh
+    uint64_t catalog_query_retry_ms{2000}; // CONTEXT.md §4: retry 2 times at 2s intervals
+    uint32_t catalog_query_max_retries{2};
+    uint64_t catalog_assembly_timeout_ms{10000};
 };
 
 struct SipDialog {
     std::string call_id;
-    std::string device_id;
+    std::string device_id;  // Parent Device ID
+    std::string channel_id; // Playable 20-digit Channel ID (equals device_id on v1 fallback)
     std::string from_tag;
     std::string to_tag;
     std::string remote_uri;
@@ -57,6 +62,7 @@ public:
     using InviteFailedCallback = std::function<void(const std::string& call_id, int status_code)>;
     using DialogByeCallback = std::function<void(const std::string& call_id)>;
     using DeviceSupersededCallback = std::function<void(const std::string& device_id)>;
+    using ChannelsInvalidatedCallback = std::function<void(const std::vector<std::string>& channel_ids)>;
 
     SipServer(EventLoop& loop,
               SipServerConfig config,
@@ -76,9 +82,14 @@ public:
     void SetOnDialogBye(DialogByeCallback cb);
     void SetOnDeviceOffline(DeviceManager::OfflineCallback cb);
     void SetOnDeviceSuperseded(DeviceSupersededCallback cb);
+    void SetOnChannelsInvalidated(ChannelsInvalidatedCallback cb);
+
+    // Sends GB/T 28181 MESSAGE (Query Catalog) to an online device with bounded UDP retries.
+    bool SendCatalogQuery(const std::string& device_id);
 
     // Idempotent for an already-active (call_id, cseq). Sends INVITE with GB28181 headers/SDP and Timer A.
-    bool SendInvite(const std::string& device_id,
+    // Resolves channel_id via DeviceManager (with v1 single-channel fallback) and routes to parent device peer_ip:port.
+    bool SendInvite(const std::string& channel_id,
                     uint16_t rtp_port,
                     uint32_t ssrc,
                     const std::string& call_id,
@@ -104,6 +115,25 @@ private:
         uint64_t elapsed_retransmit_ms{0};
         bool received_provisional{false};
     };
+
+    struct PendingCatalogQuery {
+        std::string peer_ip;
+        uint16_t peer_port{0};
+        std::string call_id;
+        std::string branch;
+        std::string from_tag;
+        std::string raw_message;
+        uint32_t sn{0};
+        uint32_t retries_sent{0};
+        uint64_t retry_interval_ms{2000};
+        TimerId retry_timer_id{0};
+    };
+
+    void OnMaintenanceTick();
+    void ScheduleCatalogQueryRetry(const std::string& device_id);
+    void OnCatalogQueryRetry(const std::string& device_id);
+    void CancelCatalogQuery(const std::string& device_id);
+    void ClearDeviceCatalogState(const std::string& device_id);
 
     void OnReadable();
     bool SendRaw(const std::string& peer_ip, uint16_t peer_port, std::string_view data);
@@ -161,7 +191,13 @@ private:
     DialogByeCallback on_dialog_bye_;
     DeviceManager::OfflineCallback on_device_offline_;
     DeviceSupersededCallback on_device_superseded_;
+    ChannelsInvalidatedCallback on_channels_invalidated_;
     std::unordered_map<std::string, ActiveDialog> dialogs_;
+    CatalogAssembler catalog_assembler_;
+    std::unordered_map<std::string, PendingCatalogQuery> pending_catalog_queries_;
+    std::unordered_map<std::string, uint64_t> last_catalog_query_ms_;
+    uint32_t next_catalog_sn_{1};
+    uint64_t next_catalog_call_seq_{1};
     bool* destroyed_flag_{nullptr};
 };
 

@@ -197,7 +197,15 @@ bool RegisterCam(gb28181::EventLoop& loop,
         "Content-Length: 0\r\n\r\n";
     if (!cam.SendStr(sip_port, req)) return false;
     gb28181::SipMessage resp;
-    return RecvOneSip(loop, cam, resp) && resp.status_code == 200;
+    if (!RecvOneSip(loop, cam, resp) || resp.status_code != 200) return false;
+    if (expires > 0) {
+        // Ack server's automatic MESSAGE (Query Catalog) so v1 stream tests start with a clean UDP socket.
+        gb28181::SipMessage cat;
+        if (RecvOneSip(loop, cam, cat, 100) && cat.is_request && cat.method == "MESSAGE") {
+            cam.SendStr(sip_port, gb28181::BuildSipResponse(cat, 200, "OK", {}, "", "v1-cat"));
+        }
+    }
+    return true;
 }
 
 std::string Make200OkWithSdp(const gb28181::SipMessage& inv,

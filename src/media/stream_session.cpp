@@ -44,18 +44,20 @@ const char* StreamStateName(StreamState state) {
 StreamSession::StreamSession(EventLoop& loop,
                              SipServer& sip_server,
                              PortPool& port_pool,
-                             std::string device_id,
+                             std::string channel_id,
                              std::string call_id,
                              uint16_t rtp_port,
                              uint32_t ssrc,
                              StreamSessionConfig config,
                              CloseRequestCallback on_close_request,
                              RtpTransportMode transport_mode,
-                             std::string expected_peer_ip)
+                             std::string expected_peer_ip,
+                             std::string parent_device_id)
     : loop_(loop),
       sip_server_(sip_server),
       port_pool_(port_pool),
-      device_id_(std::move(device_id)),
+      channel_id_(std::move(channel_id)),
+      parent_device_id_(parent_device_id.empty() ? channel_id_ : std::move(parent_device_id)),
       call_id_(std::move(call_id)),
       rtp_port_(rtp_port),
       ssrc_(ssrc),
@@ -89,10 +91,8 @@ bool StreamSession::Start() {
                 OnRtpPayload(seq, ts, payload, len);
             },
             [this](const char* reason) {
-                if (state_ != StreamState::Closing && on_close_request_) {
-                    auto cb = on_close_request_;
-                    const std::string dev = device_id_;
-                    cb(dev, 502, reason, true);
+                if (state_ != StreamState::Closing) {
+                    RequestClose(502, reason, true);
                 }
             },
             expected_peer_ip_,
@@ -117,7 +117,7 @@ bool StreamSession::Start() {
         return false;
     }
 
-    if (!sip_server_.SendInvite(device_id_, rtp_port_, ssrc_, call_id_, 1, transport_mode_)) {
+    if (!sip_server_.SendInvite(channel_id_, rtp_port_, ssrc_, call_id_, 1, transport_mode_)) {
         rtp_receiver_->Stop();
         rtp_receiver_.reset();
         return false;
@@ -129,8 +129,8 @@ bool StreamSession::Start() {
     const uint64_t inv_timeout = std::max<uint64_t>(config_.invite_timeout_ms, 1);
     invite_timer_id_ = loop_.RunAfter(inv_timeout, [this]() {
         invite_timer_id_ = 0;
-        if (state_ == StreamState::Inviting && on_close_request_) {
-            on_close_request_(device_id_, 504, "Invite Timeout", true);
+        if (state_ == StreamState::Inviting) {
+            RequestClose(504, "Invite Timeout", true);
         }
     });
     return true;
@@ -167,8 +167,8 @@ void StreamSession::RemoveSink(MediaSink* sink) {
     if (media_source_.sink_count() == 0) {
         if (state_ == StreamState::Streaming) {
             EnterIdleWait();
-        } else if (state_ == StreamState::Inviting && on_close_request_) {
-            on_close_request_(device_id_, 0, "No Subscribers", true);
+        } else if (state_ == StreamState::Inviting) {
+            RequestClose(0, "No Subscribers", true);
         }
     }
 }
@@ -180,11 +180,7 @@ void StreamSession::OnInviteOk(const SipDialog& dialog) {
     if (transport_mode_ == RtpTransportMode::TcpPassive && dialog.has_answer_sdp) {
         if (dialog.answer_transport != RtpTransportMode::TcpPassive ||
             dialog.answer_setup == "passive") {
-            if (on_close_request_) {
-                auto cb = on_close_request_;
-                const std::string dev = device_id_;
-                cb(dev, 502, "Incompatible 200 OK SDP Transport", true);
-            }
+            RequestClose(502, "Incompatible 200 OK SDP Transport", true);
             return;
         }
     }
@@ -229,7 +225,8 @@ void StreamSession::Close(int error_status, const char* reason, bool send_bye) {
 
 StreamStatsSnapshot StreamSession::Stats() const {
     StreamStatsSnapshot snap;
-    snap.device_id = device_id_;
+    snap.device_id = parent_device_id_;
+    snap.channel_id = channel_id_;
     snap.state = StreamStateName(state_);
     snap.transport = RtpTransportModeName(transport_mode_);
     snap.rtp_port = rtp_port_;
@@ -283,6 +280,16 @@ void StreamSession::OnPsVideoFrame(const PsVideoFrame& frame) {
     }
 }
 
+void StreamSession::RequestClose(int error_status, const char* reason, bool send_bye) {
+    if (!on_close_request_) {
+        return;
+    }
+    // Copy callback and key to stack so destroying this StreamSession inside the callback is UAF-safe.
+    CloseRequestCallback cb = on_close_request_;
+    const std::string ch = channel_id_;
+    cb(ch, error_status, reason, send_bye);
+}
+
 void StreamSession::CancelAllTimers() {
     if (invite_timer_id_ != 0) {
         loop_.CancelTimer(invite_timer_id_);
@@ -310,8 +317,8 @@ void StreamSession::ArmUpstreamTimer() {
             return;
         }
         const uint64_t now = EventLoop::NowMs();
-        if (now >= last_rtp_ms_ && (now - last_rtp_ms_) >= timeout && on_close_request_) {
-            on_close_request_(device_id_, 504, "Upstream RTP Timeout", true);
+        if (now >= last_rtp_ms_ && (now - last_rtp_ms_) >= timeout) {
+            RequestClose(504, "Upstream RTP Timeout", true);
         }
     });
 }
@@ -325,8 +332,8 @@ void StreamSession::EnterIdleWait() {
     const uint64_t idle_ms = std::max<uint64_t>(config_.idle_timeout_ms, 1);
     idle_timer_id_ = loop_.RunAfter(idle_ms, [this]() {
         idle_timer_id_ = 0;
-        if (state_ == StreamState::IdleWait && media_source_.sink_count() == 0 && on_close_request_) {
-            on_close_request_(device_id_, 0, "Idle Timeout", true);
+        if (state_ == StreamState::IdleWait && media_source_.sink_count() == 0) {
+            RequestClose(0, "Idle Timeout", true);
         }
     });
 }

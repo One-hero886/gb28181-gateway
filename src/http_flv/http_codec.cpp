@@ -63,25 +63,81 @@ bool HasUnsafePath(std::string_view path) {
     return false;
 }
 
+// Validates one UTF-8 sequence starting at s[i]; returns its byte length (1..4) or 0 if invalid.
+size_t ValidUtf8SeqLen(std::string_view s, size_t i) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80u) {
+        return 1;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
+            return 2;
+        }
+        return 0;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (i + 2 < s.size()) {
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                if (b0 == 0xE0u && b1 < 0xA0u) return 0; // overlong
+                if (b0 == 0xEDu && b1 >= 0xA0u) return 0; // UTF-16 surrogate
+                return 3;
+            }
+        }
+        return 0;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (i + 3 < s.size()) {
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            const auto b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                if (b0 == 0xF0u && b1 < 0x90u) return 0; // overlong
+                if (b0 == 0xF4u && b1 > 0x8Fu) return 0; // > U+10FFFF
+                return 4;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
 void AppendJsonEscaped(std::string& out, std::string_view s) {
     out.push_back('"');
-    for (char c : s) {
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
         const auto u = static_cast<unsigned char>(c);
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"':  out += "\\\""; ++i; break;
+            case '\\': out += "\\\\"; ++i; break;
+            case '\b': out += "\\b";  ++i; break;
+            case '\f': out += "\\f";  ++i; break;
+            case '\n': out += "\\n";  ++i; break;
+            case '\r': out += "\\r";  ++i; break;
+            case '\t': out += "\\t";  ++i; break;
             default:
                 if (u < 0x20u) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(u));
                     out += buf;
-                } else {
+                    ++i;
+                } else if (u == 0x7Fu) {
+                    out += "\\ufffd";
+                    ++i;
+                } else if (u < 0x80u) {
                     out.push_back(c);
+                    ++i;
+                } else {
+                    const size_t seq = ValidUtf8SeqLen(s, i);
+                    if (seq > 0) {
+                        out.append(s.data() + i, seq);
+                        i += seq;
+                    } else {
+                        // Replace raw non-UTF-8 bytes (e.g. GB2312/GBK) with U+FFFD for RFC 8259 JSON validity.
+                        out += "\\ufffd";
+                        ++i;
+                    }
                 }
                 break;
         }
@@ -334,11 +390,13 @@ std::string BuildStreamsJson(const std::vector<DeviceSession>& devices,
     std::vector<StreamStatsSnapshot> sorted_streams = streams;
     std::sort(sorted_streams.begin(), sorted_streams.end(),
               [](const StreamStatsSnapshot& a, const StreamStatsSnapshot& b) {
-                  return a.device_id < b.device_id;
+                  const std::string& ka = a.channel_id.empty() ? a.device_id : a.channel_id;
+                  const std::string& kb = b.channel_id.empty() ? b.device_id : b.channel_id;
+                  return ka < kb;
               });
 
     std::string out;
-    out.reserve(128 + sorted_devices.size() * 96 + sorted_streams.size() * 160);
+    out.reserve(128 + sorted_devices.size() * 128 + sorted_streams.size() * 192);
     out += "{\"devices\":[";
     for (size_t i = 0; i < sorted_devices.size(); ++i) {
         if (i > 0) {
@@ -351,7 +409,21 @@ std::string BuildStreamsJson(const std::vector<DeviceSession>& devices,
         AppendJsonEscaped(out, d.peer_ip + ":" + std::to_string(d.peer_port));
         out += ",\"last_seen_ms\":";
         out += std::to_string(d.last_seen_ms);
-        out.push_back('}');
+        out += ",\"channels\":[";
+        for (size_t j = 0; j < d.channels.size(); ++j) {
+            if (j > 0) {
+                out.push_back(',');
+            }
+            const auto& ch = d.channels[j];
+            out += "{\"channel_id\":";
+            AppendJsonEscaped(out, ch.channel_id);
+            out += ",\"name\":";
+            AppendJsonEscaped(out, ch.name);
+            out += ",\"status\":";
+            AppendJsonEscaped(out, ch.status.empty() ? "ON" : ch.status);
+            out.push_back('}');
+        }
+        out += "]}";
     }
     out += "],\"streams\":[";
     for (size_t i = 0; i < sorted_streams.size(); ++i) {
@@ -359,8 +431,11 @@ std::string BuildStreamsJson(const std::vector<DeviceSession>& devices,
             out.push_back(',');
         }
         const auto& s = sorted_streams[i];
+        const std::string& ch_id = s.channel_id.empty() ? s.device_id : s.channel_id;
         out += "{\"device_id\":";
         AppendJsonEscaped(out, s.device_id);
+        out += ",\"channel_id\":";
+        AppendJsonEscaped(out, ch_id);
         out += ",\"state\":";
         AppendJsonEscaped(out, s.state);
         out += ",\"transport\":";
