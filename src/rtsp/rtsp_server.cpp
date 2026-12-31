@@ -1,5 +1,6 @@
 #include "rtsp/rtsp_server.h"
 
+#include "media/media_source.h"
 #include "rtsp/h264_rtp_packetizer.h"
 #include "rtsp/rtsp_sdp.h"
 
@@ -123,14 +124,14 @@ public:
             server_.stream_manager_.Unsubscribe(channel_id_, this);
         }
 
-        pending_gop_.clear();
+        ClearPendingGop();
         send_queue_.clear();
         front_offset_ = 0;
         queued_bytes_ = 0;
     }
 
     void OnStreamReady() override {
-        if (state_ == ConnState::Closing) {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
             return;
         }
         stream_ready_ = true;
@@ -138,11 +139,15 @@ public:
 
     void OnSequenceHeader(const std::vector<uint8_t>& sps,
                           const std::vector<uint8_t>& pps) override {
-        if (state_ == ConnState::Closing) {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
             return;
         }
+        const bool seq_changed = (sps_ != sps || pps_ != pps);
         sps_ = sps;
         pps_ = pps;
+        if (seq_changed) {
+            ClearPendingGop();
+        }
 
         if (state_ == ConnState::PendingDescribe && stream_ready_ && !sps_.empty() && !pps_.empty()) {
             const std::string sdp_ip =
@@ -164,15 +169,37 @@ public:
     }
 
     void OnVideoFrame(const MediaFramePtr& frame) override {
-        if (state_ == ConnState::Closing || !frame) {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining || !frame) {
             return;
         }
         if (state_ == ConnState::Described || state_ == ConnState::Ready) {
+            // UDP waits for next live IDR on PLAY instead of bursting a cached GOP in one tick.
+            if (state_ == ConnState::Ready && transport_.kind == RtspTransportKind::UdpUnicast) {
+                return;
+            }
+            const size_t fbytes = frame->avcc_payload.size();
+            const size_t max_bytes = MaxPendingGopBytes();
             if (frame->is_keyframe) {
-                pending_gop_.clear();
+                ClearPendingGop();
+                if (fbytes <= max_bytes) {
+                    pending_gop_.push_back(frame);
+                    pending_gop_bytes_ = fbytes;
+                } else {
+                    pending_gop_capped_ = true;
+                }
+                return;
+            }
+            if (pending_gop_capped_ || pending_gop_.empty()) {
+                return;
+            }
+            if (pending_gop_.size() < MediaSource::kMaxGopFrames &&
+                fbytes <= max_bytes - pending_gop_bytes_) {
                 pending_gop_.push_back(frame);
-            } else if (!pending_gop_.empty() && pending_gop_.size() < 600u) {
-                pending_gop_.push_back(frame);
+                pending_gop_bytes_ += fbytes;
+            } else {
+                // Truncated GOP would break reference chain; discard and wait for next IDR on PLAY.
+                ClearPendingGop();
+                pending_gop_capped_ = true;
             }
             return;
         }
@@ -188,12 +215,12 @@ public:
     }
 
     void OnStreamError(int http_status, const char* /*reason*/) override {
-        if (state_ == ConnState::Closing) {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
             return;
         }
         subscribed_ = false;
         stream_ready_ = false;
-        pending_gop_.clear();
+        ClearPendingGop();
 
         if (state_ == ConnState::PendingDescribe) {
             const int status = (http_status >= 400 && http_status <= 599) ? http_status : 502;
@@ -217,8 +244,24 @@ private:
         Described,
         Ready,
         Playing,
+        Draining,
         Closing
     };
+
+    void ClearPendingGop() {
+        pending_gop_.clear();
+        pending_gop_bytes_ = 0;
+        pending_gop_capped_ = false;
+    }
+
+    size_t MaxPendingGopBytes() const {
+        const size_t cap = MediaSource::kDefaultMaxGopBytes;
+        if (server_.config_.slow_client_max_bytes > 0) {
+            return std::min<size_t>(
+                cap, std::max<size_t>(1u, server_.config_.slow_client_max_bytes / 2u));
+        }
+        return cap;
+    }
 
     void ArmIdleTimer() {
         CancelIdleTimer();
@@ -227,6 +270,14 @@ private:
                 server_.config_.idle_setup_timeout_ms,
                 [this]() { OnIdleTimeout(); });
         }
+    }
+
+    void ArmFlushTimer() {
+        CancelIdleTimer();
+        const uint64_t timeout = (server_.config_.idle_setup_timeout_ms > 0)
+                                     ? server_.config_.idle_setup_timeout_ms
+                                     : 5000u;
+        idle_timer_id_ = server_.loop_.RunAfter(timeout, [this]() { OnIdleTimeout(); });
     }
 
     void CancelIdleTimer() {
@@ -243,7 +294,35 @@ private:
             state_ == ConnState::Playing) {
             return;
         }
-        server_.CloseSession(fd_, RtspServer::CloseReason::IdleTimeout);
+        const auto reason = (state_ == ConnState::Draining)
+                                ? RtspServer::CloseReason::Normal
+                                : RtspServer::CloseReason::IdleTimeout;
+        server_.CloseSession(fd_, reason);
+    }
+
+    // Unified drain-and-close path (mirrors HttpFlvSession::SendRawAndClose):
+    // immediately unsubscribes media, closes UDP, clears pending GOP, restricts epoll to EPOLLOUT,
+    // and arms a bounded flush timeout so half-closed/stalled peers never spin or leak fds.
+    bool BeginCloseAfterFlush() {
+        if (state_ == ConnState::Closing) {
+            return false;
+        }
+        state_ = ConnState::Draining;
+        close_after_flush_ = true;
+        CancelUdpTimer();
+        CloseUdpSocket();
+        ClearPendingGop();
+        if (subscribed_) {
+            subscribed_ = false;
+            server_.stream_manager_.Unsubscribe(channel_id_, this);
+        }
+        if (send_queue_.empty()) {
+            server_.CloseSession(fd_);
+            return false;
+        }
+        UpdateEpollMask(EPOLLOUT);
+        ArmFlushTimer();
+        return true;
     }
 
     void ArmUdpTimer() {
@@ -339,7 +418,7 @@ private:
             server_.CloseSession(fd_);
             return;
         }
-        if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) {
+        if (state_ != ConnState::Draining && (events & (EPOLLIN | EPOLLRDHUP)) != 0) {
             if (!OnReadable(events)) {
                 return;
             }
@@ -375,11 +454,16 @@ private:
                 server_.CloseSession(fd_);
                 return false;
             }
+            // Prevent level-triggered EPOLLIN spin if peer floods recv_buf_ before DESCRIBE finishes.
+            if (recv_buf_.size() >= max_buf) {
+                return SendErrorAndClose(413, 0);
+            }
             return true;
         }
 
         while (!recv_buf_.empty() && state_ != ConnState::Closing &&
-               state_ != ConnState::PendingDescribe && !close_after_flush_) {
+               state_ != ConnState::Draining && state_ != ConnState::PendingDescribe &&
+               !close_after_flush_) {
             if (recv_buf_[0] == '$') {
                 uint8_t ch = 0;
                 std::string_view payload;
@@ -389,8 +473,7 @@ private:
                     break;
                 }
                 if (ist != RtspParseStatus::Complete) {
-                    SendErrorAndClose(400, 0);
-                    return true;
+                    return SendErrorAndClose(400, 0);
                 }
                 recv_buf_.erase(0, consumed);
                 continue;
@@ -406,12 +489,10 @@ private:
                 break;
             }
             if (pst == RtspParseStatus::TooLarge) {
-                SendErrorAndClose(413, 0);
-                return true;
+                return SendErrorAndClose(413, 0);
             }
             if (pst == RtspParseStatus::Invalid) {
-                SendErrorAndClose(400, 0);
-                return true;
+                return SendErrorAndClose(400, 0);
             }
 
             recv_buf_.erase(0, consumed);
@@ -420,20 +501,15 @@ private:
             }
         }
 
-        if (peer_eof || (events & EPOLLRDHUP) != 0) {
-            if (send_queue_.empty()) {
-                server_.CloseSession(fd_);
-                return false;
-            }
-            close_after_flush_ = true;
+        if (state_ != ConnState::Draining && (peer_eof || (events & EPOLLRDHUP) != 0)) {
+            return BeginCloseAfterFlush();
         }
         return true;
     }
 
     bool HandleRequest(const RtspRequest& req) {
         if (!req.cseq.has_value()) {
-            SendErrorAndClose(400, 0);
-            return true;
+            return SendErrorAndClose(400, 0);
         }
         const uint32_t cseq = *req.cseq;
 
@@ -542,6 +618,7 @@ private:
                 SendResponse(500, cseq);
                 return true;
             }
+            ClearPendingGop();
             const uint16_t srv_rtcp = (server_rtp_port_ < 65535u)
                                           ? static_cast<uint16_t>(server_rtp_port_ + 1u)
                                           : server_rtp_port_;
@@ -584,12 +661,17 @@ private:
         CancelIdleTimer();
         state_ = ConnState::Playing;
 
+        const bool replay_gop =
+            !was_playing &&
+            transport_.kind == RtspTransportKind::TcpInterleaved &&
+            !pending_gop_.empty();
         const uint16_t init_seq = packetizer_ ? packetizer_->next_seq() : 0u;
-        const uint32_t init_rtptime =
-            !pending_gop_.empty() ? static_cast<uint32_t>(pending_gop_.front()->pts_90k) : 0u;
-        const std::string rtp_info = "url=" + content_base_ + "trackID=0;seq=" +
-                                     std::to_string(init_seq) + ";rtptime=" +
-                                     std::to_string(init_rtptime);
+        std::string rtp_info = "url=" + content_base_ + "trackID=0;seq=" +
+                               std::to_string(init_seq);
+        if (replay_gop) {
+            rtp_info += ";rtptime=" +
+                        std::to_string(static_cast<uint32_t>(pending_gop_.front()->pts_90k));
+        }
 
         SendResponse(200, cseq,
                      {{"Session", SessionHeaderValue()},
@@ -598,15 +680,21 @@ private:
 
         if (!was_playing) {
             ArmUdpTimer();
-            auto gop = std::move(pending_gop_);
-            pending_gop_.clear();
-            if (gop.empty()) {
+            if (transport_.kind == RtspTransportKind::UdpUnicast) {
+                // Skip single-tick GOP burst over UDP so kernel UDP buffers never overflow; wait for next live IDR.
+                ClearPendingGop();
                 waiting_for_idr_ = true;
             } else {
-                waiting_for_idr_ = false;
-                for (const auto& f : gop) {
-                    if (!SendFrame(*f)) {
-                        return false; // Slow-client disconnect destroyed this session.
+                auto gop = std::move(pending_gop_);
+                ClearPendingGop();
+                if (gop.empty()) {
+                    waiting_for_idr_ = true;
+                } else {
+                    waiting_for_idr_ = false;
+                    for (const auto& f : gop) {
+                        if (!SendFrame(*f)) {
+                            return false; // Slow-client disconnect destroyed this session.
+                        }
                     }
                 }
             }
@@ -629,17 +717,8 @@ private:
             SendResponse(454, cseq);
             return true;
         }
-        CancelIdleTimer();
-        CancelUdpTimer();
-        CloseUdpSocket();
-        pending_gop_.clear();
-        if (subscribed_) {
-            subscribed_ = false;
-            server_.stream_manager_.Unsubscribe(channel_id_, this);
-        }
-        close_after_flush_ = true;
         SendResponse(200, cseq, {{"Session", session_id_}});
-        return true;
+        return BeginCloseAfterFlush();
     }
 
     // Returns false if this session was closed/destroyed (e.g. slow-client disconnect).
@@ -695,9 +774,9 @@ private:
         (void)EnqueueBytes(StringToBytes(raw), false);
     }
 
-    void SendErrorAndClose(int status_code, uint32_t cseq) {
-        close_after_flush_ = true;
+    bool SendErrorAndClose(int status_code, uint32_t cseq) {
         SendResponse(status_code, cseq);
+        return BeginCloseAfterFlush();
     }
 
     bool EnqueueBytes(std::vector<uint8_t> bytes, bool enforce_slow_limit) {
@@ -711,7 +790,10 @@ private:
         }
         queued_bytes_ += bytes.size();
         send_queue_.push_back(std::move(bytes));
-        UpdateEpollMask(EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+        const uint32_t desired = (state_ == ConnState::Draining)
+                                     ? EPOLLOUT
+                                     : (EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+        UpdateEpollMask(desired);
         return true;
     }
 
@@ -783,6 +865,8 @@ private:
     std::vector<uint8_t> sps_;
     std::vector<uint8_t> pps_;
     std::vector<MediaFramePtr> pending_gop_;
+    size_t pending_gop_bytes_{0};
+    bool pending_gop_capped_{false};
     std::deque<std::vector<uint8_t>> send_queue_;
     size_t front_offset_{0};
     size_t queued_bytes_{0};
