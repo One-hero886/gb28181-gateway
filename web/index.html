@@ -15,6 +15,8 @@
     .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
     .badge-on { background: #065f46; color: #d1fae5; }
     .badge-off { background: #7f1d1d; color: #fee2e2; }
+    .badge-hevc { background: #92400e; color: #fef3c7; margin-left: 6px; }
+    .rtsp-url { font-family: monospace; font-size: 12px; color: #93c5fd; margin-left: 8px; }
     video { width: 100%; max-width: 960px; background: #000; border: 1px solid #374151; border-radius: 8px; }
     pre { background: #1f2937; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 13px; }
     table { border-collapse: collapse; width: 100%; max-width: 960px; margin-bottom: 16px; }
@@ -50,6 +52,11 @@
       document.getElementById('status').textContent = msg;
     }
 
+    function buildRtspUrl(id) {
+      const host = window.location.hostname || '127.0.0.1';
+      return 'rtsp://' + host + ':8554/live/' + id;
+    }
+
     function stopPlayer() {
       if (player) {
         player.pause();
@@ -76,6 +83,14 @@
       const video = document.getElementById('video');
       const url = '/live/' + id + '.flv';
       player = flvjs.createPlayer({ type: 'flv', isLive: true, hasAudio: false, url: url });
+      player.on(flvjs.Events.ERROR, function(errType, errDetail, errInfo) {
+        const code = errInfo && errInfo.code ? errInfo.code : '';
+        if (code === 415 || String(errDetail || '').indexOf('415') !== -1) {
+          setStatus('H.265 暂不支持 HTTP-FLV，请改用 RTSP: ' + buildRtspUrl(id));
+        } else {
+          setStatus('播放错误 (' + errType + '/' + errDetail + ')，若为 H.265 请改用 RTSP: ' + buildRtspUrl(id));
+        }
+      });
       player.attachMediaElement(video);
       player.load();
       player.play().catch(function() {});
@@ -87,6 +102,13 @@
         const res = await fetch('/api/streams', { cache: 'no-store' });
         const data = await res.json();
         document.getElementById('streamsJson').textContent = JSON.stringify(data, null, 2);
+        const streamCodecByChannel = {};
+        (data.streams || []).forEach(function(s) {
+          const key = String(s.channel_id || s.device_id || '');
+          if (key && s.video_codec) {
+            streamCodecByChannel[key] = String(s.video_codec).toLowerCase();
+          }
+        });
         const tbody = document.getElementById('devicesBody');
         if (!data.devices || data.devices.length === 0) {
           const tr = document.createElement('tr');
@@ -108,6 +130,7 @@
               const chName = String(ch.name || '');
               const chStatus = String(ch.status || 'ON');
               const isOff = chStatus.toUpperCase() === 'OFF';
+              const isHevc = streamCodecByChannel[chId] === 'h265';
               const tr = document.createElement('tr');
               const tdDev = document.createElement('td');
               tdDev.textContent = devId;
@@ -121,16 +144,33 @@
               badge.className = isOff ? 'badge badge-off' : 'badge badge-on';
               badge.textContent = chStatus;
               tdName.appendChild(badge);
+              if (isHevc) {
+                const hevcBadge = document.createElement('span');
+                hevcBadge.className = 'badge badge-hevc';
+                hevcBadge.textContent = 'H.265';
+                tdName.appendChild(hevcBadge);
+              }
               const tdPeer = document.createElement('td');
               tdPeer.textContent = peer;
               const tdAct = document.createElement('td');
               const btn = document.createElement('button');
-              btn.textContent = isOff ? '离线' : '播放';
-              btn.disabled = isOff;
-              if (!isOff) {
+              if (isOff) {
+                btn.textContent = '离线';
+                btn.disabled = true;
+              } else if (isHevc) {
+                btn.textContent = '仅支持 RTSP';
+                btn.disabled = true;
+              } else {
+                btn.textContent = '播放';
                 btn.addEventListener('click', function() { playChannel(chId); });
               }
               tdAct.appendChild(btn);
+              if (isHevc) {
+                const rtspCode = document.createElement('code');
+                rtspCode.className = 'rtsp-url';
+                rtspCode.textContent = buildRtspUrl(chId);
+                tdAct.appendChild(rtspCode);
+              }
               tr.append(tdDev, tdCh, tdName, tdPeer, tdAct);
               rows.push(tr);
             });

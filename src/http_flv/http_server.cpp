@@ -133,7 +133,26 @@ public:
                 server_.stream_manager_.Unsubscribe(device_id_, this);
             }
             if (!stream_headers_sent_) {
-                SendStaticAndClose(415, "text/plain", "Unsupported Media Type\n");
+                std::string body = "Unsupported Media Type\n";
+                if (cfg.video_codec == VideoCodec::H265) {
+                    if (server_.config_.rtsp_port > 0) {
+                        const std::string_view host =
+                            (!server_.config_.public_ip.empty() &&
+                             server_.config_.public_ip != "0.0.0.0")
+                                ? std::string_view(server_.config_.public_ip)
+                                : std::string_view("127.0.0.1");
+                        body = "H.265 (HEVC) is not supported over HTTP-FLV; use RTSP: rtsp://";
+                        body.append(host.data(), host.size());
+                        body.push_back(':');
+                        body.append(std::to_string(server_.config_.rtsp_port));
+                        body.append("/live/");
+                        body.append(device_id_);
+                        body.push_back('\n');
+                    } else {
+                        body = "H.265 (HEVC) is not supported over HTTP-FLV (RTSP disabled)\n";
+                    }
+                }
+                SendStaticAndClose(415, "text/plain", body);
             } else {
                 server_.CloseSession(fd_);
             }

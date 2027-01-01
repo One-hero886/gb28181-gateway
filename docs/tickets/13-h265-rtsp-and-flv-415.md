@@ -4,11 +4,11 @@
 
 **Blocked by:** 12: PSM 编码识别、H.265 解包与 `MediaSource`/`MediaSink` 多编码接缝
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 固定十六进制单测覆盖 `H265RtpPacketizer`：Single NALU（`<=1400B`）、`3000B` 大 NALU 3 片 FU（`fu_hdr[0]=(h0&0x81)|(49<<1)`、`fu_hdr[1]=h1`、`fu_hdr[2]=S|E|FuType`）重组逐字节一致、IRAP 前内联 `VPS`/`SPS`/`PPS`、仅 AU 末包 `Marker=1`、seq 回绕与截断载荷不越界
-- [ ] 固定样本单测覆盖 `BuildRtspSdp` H.265：`a=rtpmap:96 H265/90000`、`a=fmtp:96 sprop-vps=<b64>; sprop-sps=<b64>; sprop-pps=<b64>`、`a=control:trackID=0`（H.264 SDP 保持不变）
-- [ ] `RtspServer` 进程内回环测试覆盖 H.265 流的 `DESCRIBE`/`SETUP`/`PLAY`/`TEARDOWN`（TCP Interleaved + UDP），验证中途秒开与 4MB 慢客隔离
-- [ ] `HttpServer` 测试覆盖 H.265 HTTP-FLV 拒绝：热流与冷启动 `Pending` 识别到 H.265 均立即回 `415 Unsupported Media Type`（带 CORS 与 `rtsp://` 提示）并退订，同流 RTSP 观众零受影响，唯一观众退订后正常进入空闲回收
-- [ ] `web/index.html` 读取 `/api/streams` 的 `video_codec`，对 H.265 通道显示 `H.265` 标识与 RTSP 播放地址
-- [ ] 远端（`-j1`/`-j2`）全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过
+- [x] 固定十六进制单测覆盖 `H265RtpPacketizer`：Single NALU（`<=1400B`）、`3000B` 大 NALU 3 片 FU（`fu_hdr[0]=(h0&0x81)|(49<<1)`、`fu_hdr[1]=h1`、`fu_hdr[2]=S|E|FuType`）重组逐字节一致、IRAP 前内联 `VPS`/`SPS`/`PPS`、仅 AU 末包 `Marker=1`、seq 回绕与截断载荷不越界
+- [x] 固定样本单测覆盖 `BuildRtspSdp` H.265：`a=rtpmap:96 H265/90000`、`a=fmtp:96 sprop-vps=<b64>; sprop-sps=<b64>; sprop-pps=<b64>`、`a=control:trackID=0`（H.264 SDP 保持不变）
+- [x] `RtspServer` 进程内回环测试覆盖 H.265 流的 `DESCRIBE`/`SETUP`/`PLAY`/`TEARDOWN`（TCP Interleaved + UDP），验证中途秒开与 4MB 慢客隔离
+- [x] `HttpServer` 测试覆盖 H.265 HTTP-FLV 拒绝：热流与冷启动 `Pending` 识别到 H.265 均立即回 `415 Unsupported Media Type`（带 CORS 与 `rtsp://` 提示）并退订，同流 RTSP 观众零受影响，唯一观众退订后正常进入空闲回收
+- [x] `web/index.html` 读取 `/api/streams` 的 `video_codec`，对 H.265 通道显示 `H.265` 标识与 RTSP 播放地址
+- [x] 远端（`-j1`/`-j2`）全量 CTest 在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过

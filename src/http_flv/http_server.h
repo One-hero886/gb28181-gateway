@@ -16,6 +16,8 @@ namespace gb28181 {
 struct HttpServerConfig {
     std::string bind_ip{"0.0.0.0"};
     uint16_t bind_port{8080}; // 0 binds an ephemeral port
+    std::string public_ip{"127.0.0.1"};
+    uint16_t rtsp_port{8554}; // 0 indicates RTSP disabled
     size_t slow_client_max_bytes{4 * 1024 * 1024};
     size_t max_write_bytes_per_tick{256 * 1024};
     size_t max_accepts_per_tick{64};

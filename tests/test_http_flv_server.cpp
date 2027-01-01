@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <netinet/in.h>
 #include <string>
 #include <sys/epoll.h>
@@ -394,7 +395,10 @@ struct TestGateway {
     TestGateway(uint64_t invite_timeout_ms = 500,
                 size_t slow_max_bytes = 4 * 1024 * 1024,
                 size_t write_budget = 256 * 1024,
-                uint64_t req_hdr_timeout_ms = 10000)
+                uint64_t req_hdr_timeout_ms = 10000,
+                std::string public_ip = "127.0.0.1",
+                uint16_t rtsp_port = 8554,
+                std::string index_html_path = "web/index.html")
         : port_pool(15000, 15040) {
         gb28181::SipServerConfig scfg;
         scfg.bind_ip = "127.0.0.1";
@@ -414,10 +418,12 @@ struct TestGateway {
         gb28181::HttpServerConfig hcfg;
         hcfg.bind_ip = "127.0.0.1";
         hcfg.bind_port = 0;
+        hcfg.public_ip = std::move(public_ip);
+        hcfg.rtsp_port = rtsp_port;
         hcfg.slow_client_max_bytes = slow_max_bytes;
         hcfg.max_write_bytes_per_tick = write_budget;
         hcfg.request_header_timeout_ms = req_hdr_timeout_ms;
-        hcfg.index_html_path = "web/index.html";
+        hcfg.index_html_path = std::move(index_html_path);
         http = std::make_unique<gb28181::HttpServer>(loop, *sm, sip->device_manager(), hcfg);
         EXPECT_TRUE(http->Start());
     }
@@ -1159,6 +1165,397 @@ void TestMidStreamUpstreamByeAndMaxConnections() {
     }
 }
 
+std::vector<uint8_t> BuildH265Psm() {
+    return {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x04,
+        0x24, 0xE0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+}
+
+void SendH265PsFrameOverRtp(int udp_fd,
+                            uint16_t dst_port,
+                            uint32_t ssrc,
+                            uint16_t& seq,
+                            int64_t pts_ms,
+                            int64_t dts_ms,
+                            const std::vector<uint8_t>& annexb,
+                            bool include_psm) {
+    std::vector<uint8_t> ps;
+    if (include_psm) {
+        auto pack = gb28181_test::SpecC1PackHeader(0);
+        auto psm = BuildH265Psm();
+        ps.insert(ps.end(), pack.begin(), pack.end());
+        ps.insert(ps.end(), psm.begin(), psm.end());
+    }
+    const int64_t pts_90k = pts_ms * 90LL;
+    const int64_t dts_90k = dts_ms * 90LL;
+    std::vector<uint8_t> pes = (pts_90k == dts_90k)
+                                   ? gb28181_test::BuildPes(0xE0, pts_90k, std::nullopt, annexb)
+                                   : gb28181_test::BuildPes(0xE0, pts_90k, dts_90k, annexb);
+    ps.insert(ps.end(), pes.begin(), pes.end());
+
+    const size_t kMaxChunk = 1200;
+    for (size_t off = 0; off < ps.size(); off += kMaxChunk) {
+        const size_t n = std::min(kMaxChunk, ps.size() - off);
+        std::vector<uint8_t> chunk(ps.begin() + static_cast<std::ptrdiff_t>(off),
+                                   ps.begin() + static_cast<std::ptrdiff_t>(off + n));
+        const bool is_last = (off + n == ps.size());
+        auto rtp = BuildRtpPacket(seq++, static_cast<uint32_t>(dts_90k), ssrc, chunk, is_last);
+        SendUdp(udp_fd, dst_port, rtp.data(), rtp.size());
+    }
+}
+
+std::string ResolveWebIndexHtmlPath() {
+    for (const char* candidate : {"web/index.html", "../web/index.html"}) {
+        std::ifstream ifs(candidate);
+        if (ifs.is_open()) {
+            return std::string(candidate);
+        }
+    }
+    return "web/index.html";
+}
+
+class CountingH265Sink : public gb28181::MediaSink {
+public:
+    void OnStreamReady() override { ++ready_count; }
+    void OnVideoConfig(const gb28181::VideoConfig& cfg) override {
+        ++config_count;
+        last_codec = cfg.video_codec;
+    }
+    void OnSequenceHeader(const std::vector<uint8_t>&,
+                          const std::vector<uint8_t>&) override {}
+    void OnVideoFrame(const gb28181::MediaFramePtr& frame) override {
+        if (frame && frame->codec == gb28181::VideoCodec::H265) {
+            ++frame_count;
+        }
+    }
+    void OnStreamError(int, const char*) override { ++error_count; }
+
+    size_t ready_count{0};
+    size_t config_count{0};
+    size_t frame_count{0};
+    size_t error_count{0};
+    gb28181::VideoCodec last_codec{gb28181::VideoCodec::Unknown};
+};
+
+// 6. Ticket 13 Cycle 3: H.265 HTTP-FLV 415 with RTSP hint (cold-start + concurrent H.265 viewer +
+//    sole-viewer teardown/port reclaim + rtsp_port=0 + GET / web/index.html H.265 UI).
+void TestH265Flv415AndWebUi() {
+    const std::string web_path = ResolveWebIndexHtmlPath();
+    {
+        std::ifstream check_web(web_path);
+        EXPECT_TRUE(check_web.is_open());
+    }
+
+    const std::vector<uint8_t> vps = {0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60};
+    const std::vector<uint8_t> sps = {0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03};
+    const std::vector<uint8_t> pps = {0x44, 0x01, 0xC1, 0x40};
+    const std::vector<uint8_t> idr = {0x26, 0x01, 0x80, 0xAA, 0xBB, 0xCC};
+    const std::vector<uint8_t> trail = {0x02, 0x01, 0x80, 0x11, 0x22, 0x33};
+
+    // Subcase A + B + D: public_ip=203.0.113.10, rtsp_port=8554, real web/index.html.
+    {
+        TestGateway gw(1000, 4 * 1024 * 1024, 256 * 1024, 10000, "203.0.113.10", 8554, web_path);
+        const size_t initial_free_ports = gw.port_pool.FreeCount();
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        // Subcase D: GET / loads real web/index.html containing H.265 badge and rtsp:// hint.
+        {
+            int fd = CreateNonBlockingTcpClient(gw.http->local_port());
+            SendAllTcp(fd, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            std::string resp;
+            bool eof = false;
+            auto poll = gw.loop.RunEvery(5, [&]() {
+                DrainTcp(fd, resp, eof);
+                if (eof) gw.loop.Quit();
+            });
+            auto guard = gw.loop.RunAfter(800, [&]() { gw.loop.Quit(); });
+            gw.loop.Run();
+            gw.loop.CancelTimer(poll);
+            gw.loop.CancelTimer(guard);
+            ::close(fd);
+            EXPECT_TRUE(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+            EXPECT_TRUE(resp.find("video_codec") != std::string::npos);
+            EXPECT_TRUE(resp.find("H.265") != std::string::npos);
+            EXPECT_TRUE(resp.find("badge-hevc") != std::string::npos);
+            EXPECT_TRUE(resp.find("rtsp://") != std::string::npos);
+        }
+
+        // Subcase A: Cold-start sole HTTP-FLV viewer -> H.265 detected -> 415 + RTSP URL ->
+        // unsubscribe -> repeated 415 retries during IdleWait must NOT reset idle timer ->
+        // BYE + 100% port reclaim on schedule.
+        {
+            int fd = CreateNonBlockingTcpClient(gw.http->local_port());
+            SendAllTcp(fd, std::string("GET /live/") + kDev1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+            bool sent_200 = false;
+            bool got_ack = false;
+            bool pushed = false;
+            bool got_bye = false;
+            uint16_t gw_rtp_port = 0;
+            uint32_t gw_ssrc = 0;
+            uint16_t rtp_seq = 1;
+            std::string resp;
+            bool eof = false;
+            uint64_t first_415_ms = 0;
+            uint64_t last_retry_ms = 0;
+            int retry_fd = -1;
+            std::string retry_resp;
+            bool retry_eof = false;
+            int retry_415_count = 0;
+            uint64_t bye_ms = 0;
+
+            auto poll = gw.loop.RunEvery(10, [&]() {
+                std::string pkt;
+                while (RecvUdpStr(cam_fd, pkt)) {
+                    gb28181::SipMessage msg;
+                    if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) {
+                        continue;
+                    }
+                    if (msg.method == "INVITE" && !sent_200) {
+                        gb28181::GbSdpInfo sdp;
+                        if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                            gw_rtp_port = sdp.port;
+                            gw_ssrc = sdp.ssrc;
+                            SendUdpStr(cam_fd, gw.sip->local_port(),
+                                       Build200OkForInvite(msg, gw_ssrc, cam_port));
+                            sent_200 = true;
+                        }
+                    } else if (msg.method == "ACK") {
+                        got_ack = true;
+                    } else if (msg.method == "BYE") {
+                        got_bye = true;
+                        bye_ms = gb28181::EventLoop::NowMs();
+                        SendUdpStr(cam_fd, gw.sip->local_port(),
+                                   gb28181::BuildSipResponse(msg, 200, "OK"));
+                    }
+                }
+
+                if (got_ack && !pushed) {
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                                           MakeAnnexB({vps, sps, pps, idr}), true);
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                                           MakeAnnexB({trail}), false);
+                    pushed = true;
+                }
+
+                DrainTcp(fd, resp, eof);
+                const uint64_t now_ms = gb28181::EventLoop::NowMs();
+                if (eof && first_415_ms == 0) {
+                    first_415_ms = now_ms;
+                }
+
+                // Poll with repeated FLV retries every 80ms (< idle_timeout_ms=300ms) while in IdleWait.
+                if (first_415_ms > 0 && !got_bye && retry_fd < 0 && retry_415_count < 3 &&
+                    (last_retry_ms == 0 || now_ms - last_retry_ms >= 80)) {
+                    retry_fd = CreateNonBlockingTcpClient(gw.http->local_port());
+                    if (retry_fd >= 0) {
+                        retry_resp.clear();
+                        retry_eof = false;
+                        SendAllTcp(retry_fd,
+                                   std::string("GET /live/") + kDev1 +
+                                       ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        last_retry_ms = now_ms;
+                    }
+                }
+                if (retry_fd >= 0) {
+                    DrainTcp(retry_fd, retry_resp, retry_eof);
+                    if (retry_eof) {
+                        if (retry_resp.find("HTTP/1.1 415 Unsupported Media Type\r\n") == 0) {
+                            ++retry_415_count;
+                        }
+                        ::close(retry_fd);
+                        retry_fd = -1;
+                    }
+                }
+
+                if (eof && got_bye && gw.sm->ActiveStreamCount() == 0 && retry_fd < 0) {
+                    gw.loop.Quit();
+                }
+            });
+            auto guard = gw.loop.RunAfter(1200, [&]() { gw.loop.Quit(); });
+            gw.loop.Run();
+            gw.loop.CancelTimer(poll);
+            gw.loop.CancelTimer(guard);
+            if (retry_fd >= 0) ::close(retry_fd);
+            ::close(fd);
+
+            EXPECT_TRUE(eof);
+            EXPECT_TRUE(resp.find("HTTP/1.1 415 Unsupported Media Type\r\n") == 0);
+            EXPECT_TRUE(resp.find("Content-Type: text/plain\r\n") != std::string::npos);
+            EXPECT_TRUE(resp.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+            EXPECT_TRUE(resp.find("Cache-Control: no-cache\r\n") != std::string::npos);
+            EXPECT_TRUE(resp.find("rtsp://203.0.113.10:8554/live/" + std::string(kDev1)) !=
+                        std::string::npos);
+            EXPECT_TRUE(retry_415_count >= 2);
+            EXPECT_TRUE(got_bye);
+            EXPECT_TRUE(first_415_ms > 0 && bye_ms >= first_415_ms &&
+                        (bye_ms - first_415_ms) < 800);
+            EXPECT_EQ(gw.sm->ActiveStreamCount(), 0u);
+            EXPECT_EQ(gw.port_pool.FreeCount(), initial_free_ports);
+        }
+
+        // Subcase B: Active H.265 sink (e.g. RTSP viewer) stays completely undisturbed when a
+        // hot-stream HTTP-FLV request gets rejected with 415.
+        {
+            CountingH265Sink rtsp_sink;
+            EXPECT_TRUE(gw.sm->Subscribe(kDev1, &rtsp_sink));
+
+            bool sent_200 = false;
+            bool got_ack = false;
+            bool pushed_init = false;
+            bool sent_flv_req = false;
+            bool pushed_post_415 = false;
+            bool unsubscribed_rtsp = false;
+            bool got_bye = false;
+            uint16_t gw_rtp_port = 0;
+            uint32_t gw_ssrc = 0;
+            uint16_t rtp_seq = 100;
+            int flv_fd = -1;
+            std::string flv_resp;
+            bool flv_eof = false;
+            size_t frames_before_post_415 = 0;
+
+            auto poll = gw.loop.RunEvery(10, [&]() {
+                std::string pkt;
+                while (RecvUdpStr(cam_fd, pkt)) {
+                    gb28181::SipMessage msg;
+                    if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) {
+                        continue;
+                    }
+                    if (msg.method == "INVITE" && !sent_200) {
+                        gb28181::GbSdpInfo sdp;
+                        if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                            gw_rtp_port = sdp.port;
+                            gw_ssrc = sdp.ssrc;
+                            SendUdpStr(cam_fd, gw.sip->local_port(),
+                                       Build200OkForInvite(msg, gw_ssrc, cam_port));
+                            sent_200 = true;
+                        }
+                    } else if (msg.method == "ACK") {
+                        got_ack = true;
+                    } else if (msg.method == "BYE") {
+                        got_bye = true;
+                        SendUdpStr(cam_fd, gw.sip->local_port(),
+                                   gb28181::BuildSipResponse(msg, 200, "OK"));
+                    }
+                }
+
+                if (got_ack && !pushed_init) {
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 2000, 2000,
+                                           MakeAnnexB({vps, sps, pps, idr}), true);
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 2040, 2040,
+                                           MakeAnnexB({trail}), false);
+                    pushed_init = true;
+                }
+
+                if (rtsp_sink.frame_count >= 1 && !sent_flv_req) {
+                    flv_fd = CreateNonBlockingTcpClient(gw.http->local_port());
+                    SendAllTcp(flv_fd,
+                               std::string("GET /live/") + kDev1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    sent_flv_req = true;
+                }
+
+                if (flv_fd >= 0) {
+                    DrainTcp(flv_fd, flv_resp, flv_eof);
+                }
+
+                if (flv_eof && !pushed_post_415) {
+                    frames_before_post_415 = rtsp_sink.frame_count;
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 2080, 2080,
+                                           MakeAnnexB({trail}), false);
+                    SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 2120, 2120,
+                                           MakeAnnexB({trail}), false);
+                    pushed_post_415 = true;
+                }
+
+                if (pushed_post_415 && !unsubscribed_rtsp &&
+                    rtsp_sink.frame_count >= frames_before_post_415 + 2) {
+                    gw.sm->Unsubscribe(kDev1, &rtsp_sink);
+                    unsubscribed_rtsp = true;
+                }
+
+                if (unsubscribed_rtsp && got_bye && gw.sm->ActiveStreamCount() == 0) {
+                    gw.loop.Quit();
+                }
+            });
+            auto guard = gw.loop.RunAfter(2500, [&]() { gw.loop.Quit(); });
+            gw.loop.Run();
+            gw.loop.CancelTimer(poll);
+            gw.loop.CancelTimer(guard);
+            if (flv_fd >= 0) ::close(flv_fd);
+
+            EXPECT_TRUE(flv_eof);
+            EXPECT_TRUE(flv_resp.find("HTTP/1.1 415 Unsupported Media Type\r\n") == 0);
+            EXPECT_TRUE(flv_resp.find("rtsp://203.0.113.10:8554/live/" + std::string(kDev1)) !=
+                        std::string::npos);
+            EXPECT_EQ(rtsp_sink.error_count, 0u);
+            EXPECT_EQ(rtsp_sink.last_codec, gb28181::VideoCodec::H265);
+            EXPECT_TRUE(rtsp_sink.frame_count >= frames_before_post_415 + 2);
+            EXPECT_TRUE(got_bye);
+            EXPECT_EQ(gw.sm->ActiveStreamCount(), 0u);
+            EXPECT_EQ(gw.port_pool.FreeCount(), initial_free_ports);
+        }
+
+        ::close(cam_fd);
+    }
+
+    // Subcase C: rtsp_port == 0 -> 415 body must NOT emit an invalid rtsp://...:0/ URL.
+    {
+        TestGateway gw0(1000, 4 * 1024 * 1024, 256 * 1024, 10000, "203.0.113.10", 0 /*disabled*/,
+                        web_path);
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw0.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        int fd = CreateNonBlockingTcpClient(gw0.http->local_port());
+        SendAllTcp(fd, std::string("GET /live/") + kDev1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        bool sent_200 = false;
+        bool got_ack = false;
+        bool pushed = false;
+        uint16_t gw_rtp_port = 0;
+        uint32_t gw_ssrc = 0;
+        uint16_t rtp_seq = 1;
+        std::string resp;
+        bool eof = false;
+
+        auto poll = gw0.loop.RunEvery(10, [&]() {
+            PumpCameraInviteAck(cam_fd, cam_port, gw0.sip->local_port(), sent_200, got_ack,
+                                gw_rtp_port, gw_ssrc);
+            if (got_ack && !pushed) {
+                SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1000, 1000,
+                                       MakeAnnexB({vps, sps, pps, idr}), true);
+                SendH265PsFrameOverRtp(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, 1040, 1040,
+                                       MakeAnnexB({trail}), false);
+                pushed = true;
+            }
+            DrainTcp(fd, resp, eof);
+            if (eof) {
+                gw0.loop.Quit();
+            }
+        });
+        auto guard = gw0.loop.RunAfter(1500, [&]() { gw0.loop.Quit(); });
+        gw0.loop.Run();
+        gw0.loop.CancelTimer(poll);
+        gw0.loop.CancelTimer(guard);
+        ::close(fd);
+        ::close(cam_fd);
+
+        EXPECT_TRUE(eof);
+        EXPECT_TRUE(resp.find("HTTP/1.1 415 Unsupported Media Type\r\n") == 0);
+        EXPECT_TRUE(resp.find("H.265") != std::string::npos);
+        EXPECT_TRUE(resp.find("rtsp://") == std::string::npos);
+        EXPECT_TRUE(resp.find(":0/") == std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1167,6 +1564,7 @@ int main() {
     TestLiveFlvColdStartMidJoinAndSpsPpsChange();
     TestSlowClientBackpressureAndWriteBudget();
     TestMidStreamUpstreamByeAndMaxConnections();
+    TestH265Flv415AndWebUi();
 
     if (g_failures == 0) {
         std::printf("ALL test_http_flv_server PASSED\n");

@@ -2,6 +2,7 @@
 
 #include "media/media_source.h"
 #include "rtsp/h264_rtp_packetizer.h"
+#include "rtsp/h265_rtp_packetizer.h"
 #include "rtsp/rtsp_sdp.h"
 
 #include <algorithm>
@@ -141,7 +142,9 @@ public:
         if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
             return;
         }
-        if (cfg.video_codec != VideoCodec::H264) {
+        const bool supported =
+            (cfg.video_codec == VideoCodec::H264 || cfg.video_codec == VideoCodec::H265);
+        if (!supported) {
             if (subscribed_) {
                 subscribed_ = false;
                 server_.stream_manager_.Unsubscribe(channel_id_, this);
@@ -160,27 +163,34 @@ public:
             }
             return;
         }
-        OnSequenceHeader(cfg.sps, cfg.pps);
-    }
 
-    void OnSequenceHeader(const std::vector<uint8_t>& sps,
-                          const std::vector<uint8_t>& pps) override {
-        if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
+        if (state_ != ConnState::PendingDescribe &&
+            video_config_.video_codec != VideoCodec::Unknown &&
+            video_config_.video_codec != cfg.video_codec) {
+            // Codec switched after RTSP SDP was already negotiated; close session cleanly.
+            server_.CloseSession(fd_);
             return;
         }
-        const bool seq_changed = (sps_ != sps || pps_ != pps);
-        sps_ = sps;
-        pps_ = pps;
+
+        const bool seq_changed = (video_config_.video_codec != cfg.video_codec ||
+                                  video_config_.vps != cfg.vps ||
+                                  video_config_.sps != cfg.sps ||
+                                  video_config_.pps != cfg.pps);
+        video_config_ = cfg;
         if (seq_changed) {
             ClearPendingGop();
         }
 
-        if (state_ == ConnState::PendingDescribe && stream_ready_ && !sps_.empty() && !pps_.empty()) {
+        const bool has_params = (video_config_.video_codec == VideoCodec::H265)
+                                    ? (!video_config_.vps.empty() && !video_config_.sps.empty() &&
+                                       !video_config_.pps.empty())
+                                    : (!video_config_.sps.empty() && !video_config_.pps.empty());
+        if (state_ == ConnState::PendingDescribe && stream_ready_ && has_params) {
             const std::string sdp_ip =
                 (!server_.config_.public_ip.empty() && server_.config_.public_ip != "0.0.0.0")
                     ? server_.config_.public_ip
                     : std::string("127.0.0.1");
-            const std::string sdp = BuildRtspSdp(channel_id_, sdp_ip, sps_, pps_);
+            const std::string sdp = BuildRtspSdp(channel_id_, sdp_ip, video_config_);
             const std::string resp = BuildRtspResponse(
                 200,
                 "OK",
@@ -194,9 +204,18 @@ public:
         }
     }
 
+    void OnSequenceHeader(const std::vector<uint8_t>& sps,
+                          const std::vector<uint8_t>& pps) override {
+        VideoConfig cfg;
+        cfg.video_codec = VideoCodec::H264;
+        cfg.sps = sps;
+        cfg.pps = pps;
+        OnVideoConfig(cfg);
+    }
+
     void OnVideoFrame(const MediaFramePtr& frame) override {
         if (state_ == ConnState::Closing || state_ == ConnState::Draining || !frame ||
-            frame->codec != VideoCodec::H264) {
+            frame->codec != video_config_.video_codec) {
             return;
         }
         if (state_ == ConnState::Described || state_ == ConnState::Ready) {
@@ -630,7 +649,13 @@ private:
         transport_ = *parsed_transport;
         ssrc_ = server_.NextSsrc();
         session_id_ = server_.NextSessionId();
-        packetizer_ = std::make_unique<H264RtpPacketizer>(ssrc_);
+        if (video_config_.video_codec == VideoCodec::H265) {
+            h265_packetizer_ = std::make_unique<H265RtpPacketizer>(ssrc_);
+            h264_packetizer_.reset();
+        } else {
+            h264_packetizer_ = std::make_unique<H264RtpPacketizer>(ssrc_);
+            h265_packetizer_.reset();
+        }
 
         std::string transport_reply;
         if (transport_.kind == RtspTransportKind::TcpInterleaved) {
@@ -640,7 +665,8 @@ private:
                               ";ssrc=" + FormatSsrcHex(ssrc_);
         } else {
             if (!OpenUdpSocket()) {
-                packetizer_.reset();
+                h264_packetizer_.reset();
+                h265_packetizer_.reset();
                 session_id_.clear();
                 SendResponse(500, cseq);
                 return true;
@@ -692,7 +718,9 @@ private:
             !was_playing &&
             transport_.kind == RtspTransportKind::TcpInterleaved &&
             !pending_gop_.empty();
-        const uint16_t init_seq = packetizer_ ? packetizer_->next_seq() : 0u;
+        const uint16_t init_seq = h265_packetizer_
+                                      ? h265_packetizer_->next_seq()
+                                      : (h264_packetizer_ ? h264_packetizer_->next_seq() : 0u);
         std::string rtp_info = "url=" + content_base_ + "trackID=0;seq=" +
                                std::to_string(init_seq);
         if (replay_gop) {
@@ -750,40 +778,46 @@ private:
 
     // Returns false if this session was closed/destroyed (e.g. slow-client disconnect).
     bool SendFrame(const MediaFrame& frame) {
-        if (state_ != ConnState::Playing || !packetizer_) {
+        if (state_ != ConnState::Playing || (!h264_packetizer_ && !h265_packetizer_)) {
             return state_ != ConnState::Closing;
         }
 
         bool slow_overflow = false;
-        packetizer_->PacketizeFrame(
-            frame, sps_, pps_,
-            [this, &slow_overflow](const uint8_t* rtp_data, size_t rtp_len) -> bool {
-                if (transport_.kind == RtspTransportKind::TcpInterleaved) {
-                    std::vector<uint8_t> framed;
-                    if (!AppendRtspInterleavedFrame(
-                            framed, transport_.interleaved_rtp_ch, rtp_data, rtp_len)) {
-                        return true;
-                    }
-                    if (queued_bytes_ + framed.size() > server_.config_.slow_client_max_bytes) {
-                        slow_overflow = true;
-                        return false;
-                    }
-                    queued_bytes_ += framed.size();
-                    send_queue_.push_back(std::move(framed));
-                    UpdateEpollMask(EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+        auto emit_rtp = [this, &slow_overflow](const uint8_t* rtp_data, size_t rtp_len) -> bool {
+            if (transport_.kind == RtspTransportKind::TcpInterleaved) {
+                std::vector<uint8_t> framed;
+                if (!AppendRtspInterleavedFrame(
+                        framed, transport_.interleaved_rtp_ch, rtp_data, rtp_len)) {
                     return true;
                 }
-
-                if (udp_fd_ >= 0) {
-                    (void)::sendto(udp_fd_,
-                                   rtp_data,
-                                   rtp_len,
-                                   0,
-                                   reinterpret_cast<const sockaddr*>(&udp_peer_addr_),
-                                   sizeof(udp_peer_addr_));
+                if (queued_bytes_ + framed.size() > server_.config_.slow_client_max_bytes) {
+                    slow_overflow = true;
+                    return false;
                 }
+                queued_bytes_ += framed.size();
+                send_queue_.push_back(std::move(framed));
+                UpdateEpollMask(EPOLLIN | EPOLLRDHUP | EPOLLOUT);
                 return true;
-            });
+            }
+
+            if (udp_fd_ >= 0) {
+                (void)::sendto(udp_fd_,
+                               rtp_data,
+                               rtp_len,
+                               0,
+                               reinterpret_cast<const sockaddr*>(&udp_peer_addr_),
+                               sizeof(udp_peer_addr_));
+            }
+            return true;
+        };
+
+        if (frame.codec == VideoCodec::H265 && h265_packetizer_) {
+            h265_packetizer_->PacketizeFrame(
+                frame, video_config_.vps, video_config_.sps, video_config_.pps, emit_rtp);
+        } else if (frame.codec == VideoCodec::H264 && h264_packetizer_) {
+            h264_packetizer_->PacketizeFrame(
+                frame, video_config_.sps, video_config_.pps, emit_rtp);
+        }
 
         if (slow_overflow) {
             server_.CloseSession(fd_, RtspServer::CloseReason::SlowClient);
@@ -878,7 +912,8 @@ private:
     uint32_t pending_describe_cseq_{0};
     uint32_t ssrc_{0};
     RtspTransportSpec transport_;
-    std::unique_ptr<H264RtpPacketizer> packetizer_;
+    std::unique_ptr<H264RtpPacketizer> h264_packetizer_;
+    std::unique_ptr<H265RtpPacketizer> h265_packetizer_;
     int udp_fd_{-1};
     uint16_t server_rtp_port_{0};
     sockaddr_in udp_peer_addr_{};
@@ -889,8 +924,7 @@ private:
     TimerId idle_timer_id_{0};
     TimerId udp_timer_id_{0};
     uint64_t last_active_ms_{0};
-    std::vector<uint8_t> sps_;
-    std::vector<uint8_t> pps_;
+    VideoConfig video_config_;
     std::vector<MediaFramePtr> pending_gop_;
     size_t pending_gop_bytes_{0};
     bool pending_gop_capped_{false};

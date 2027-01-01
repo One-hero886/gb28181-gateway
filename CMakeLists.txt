@@ -76,6 +76,7 @@ add_library(gw_rtsp STATIC
     src/rtsp/rtsp_sdp.cpp
     src/rtsp/rtsp_codec.cpp
     src/rtsp/h264_rtp_packetizer.cpp
+    src/rtsp/h265_rtp_packetizer.cpp
     src/rtsp/rtsp_server.cpp
 )
 target_include_directories(gw_rtsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -214,6 +215,10 @@ add_test(NAME rtsp_codec COMMAND test_rtsp_codec)
 add_executable(test_h264_rtp_packetizer tests/test_h264_rtp_packetizer.cpp)
 target_link_libraries(test_h264_rtp_packetizer PRIVATE gw_rtsp gw_media gw_demux gw_rtp gw_common)
 add_test(NAME h264_rtp_packetizer COMMAND test_h264_rtp_packetizer)
+
+add_executable(test_h265_rtp_packetizer tests/test_h265_rtp_packetizer.cpp)
+target_link_libraries(test_h265_rtp_packetizer PRIVATE gw_rtsp gw_media gw_demux gw_rtp gw_common)
+add_test(NAME h265_rtp_packetizer COMMAND test_h265_rtp_packetizer)
 
 add_executable(test_rtsp_server tests/test_rtsp_server.cpp)
 target_link_libraries(test_rtsp_server PRIVATE gw_app gw_http_flv gw_rtsp gw_media gw_sip gw_rtp gw_demux gw_common gw_reactor)

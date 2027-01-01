@@ -157,19 +157,17 @@ void StreamSession::AddSink(MediaSink* sink) {
         return;
     }
 
-    if (state_ == StreamState::IdleWait) {
+    DestroyGuard guard(destroyed_flag_);
+    media_source_.AddSink(sink);
+    if (guard.destroyed) return;
+
+    if (state_ == StreamState::IdleWait && media_source_.sink_count() > 0) {
         if (idle_timer_id_ != 0) {
             loop_.CancelTimer(idle_timer_id_);
             idle_timer_id_ = 0;
         }
         state_ = StreamState::Streaming;
-    }
-
-    DestroyGuard guard(destroyed_flag_);
-    media_source_.AddSink(sink);
-    if (guard.destroyed) return;
-
-    if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {
+    } else if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {
         EnterIdleWait();
     }
 }

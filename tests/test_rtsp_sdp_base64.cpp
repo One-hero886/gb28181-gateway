@@ -92,6 +92,30 @@ void TestBuildRtspSdpFixedFixture() {
     EXPECT_TRUE(fallback_sdp.find("o=- 0 0 IN IP4 0.0.0.0\r\n") != std::string::npos);
     EXPECT_TRUE(fallback_sdp.find("m=video 0 RTP/AVP 97\r\n") != std::string::npos);
     EXPECT_TRUE(fallback_sdp.find("profile-level-id=42001F") != std::string::npos);
+
+    // Ticket 13 Cycle 2: H.265 VideoConfig SDP (RFC 7798 sprop-vps/sprop-sps/sprop-pps)
+    gb28181::VideoConfig h265_cfg;
+    h265_cfg.video_codec = gb28181::VideoCodec::H265;
+    h265_cfg.vps = {0x40, 0x01, 0x0C, 0x80};
+    h265_cfg.sps = {0x42, 0x01, 0x60, 0x80};
+    h265_cfg.pps = {0x44, 0x01, 0xC1, 0x40};
+    const std::string h265_sdp = gb28181::BuildRtspSdp(
+        "34020000001310000001", "123.57.71.72", h265_cfg, 96, "trackID=0");
+    EXPECT_TRUE(h265_sdp.find("m=video 0 RTP/AVP 96\r\n") != std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("a=rtpmap:96 H265/90000\r\n") != std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("a=fmtp:96 sprop-vps=QAEMgA==; sprop-sps=QgFggA==; sprop-pps=RAHBQA==\r\n") !=
+                std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("a=control:trackID=0\r\n") != std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("H264") == std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("sprop-parameter-sets") == std::string::npos);
+
+    // H.264 VideoConfig overload produces identical SDP to the v2 6-arg overload
+    gb28181::VideoConfig h264_cfg;
+    h264_cfg.video_codec = gb28181::VideoCodec::H264;
+    h264_cfg.sps = sps;
+    h264_cfg.pps = pps;
+    EXPECT_EQ(gb28181::BuildRtspSdp("34020000001310000001", "123.57.71.72", h264_cfg, 96, "trackID=0"),
+              sdp);
 }
 
 // 3. 90kHz pts_90k/dts_90k passthrough (exact non-ms ticks, B-frame, v1 default fallback, PsDemuxer wrap)

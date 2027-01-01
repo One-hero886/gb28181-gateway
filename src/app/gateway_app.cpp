@@ -100,6 +100,8 @@ bool GatewayApp::Start(std::string* err) {
     HttpServerConfig http_cfg;
     http_cfg.bind_ip = config_.sip_ip;
     http_cfg.bind_port = config_.http_port;
+    http_cfg.public_ip = config_.public_ip;
+    http_cfg.rtsp_port = config_.rtsp_port;
     http_cfg.slow_client_max_bytes = config_.slow_client_max_bytes;
 
     http_server_ = std::make_unique<HttpServer>(
