@@ -1,13 +1,16 @@
 #include "rtsp/rtsp_server.h"
 
 #include "media/media_source.h"
+#include "rtsp/g711_rtp_packetizer.h"
 #include "rtsp/h264_rtp_packetizer.h"
 #include "rtsp/h265_rtp_packetizer.h"
+#include "rtsp/rtcp_sr.h"
 #include "rtsp/rtsp_sdp.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -79,6 +82,29 @@ std::string FormatSsrcHex(uint32_t ssrc) {
     return std::string(buf);
 }
 
+uint64_t NowWallclockUs() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    return (us > 0) ? static_cast<uint64_t>(us) : 0ULL;
+}
+
+uint64_t NowMonotonicUs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    return (us > 0) ? static_cast<uint64_t>(us) : 0ULL;
+}
+
+bool InterleavedChannelsOverlap(const RtspTransportSpec& a, const RtspTransportSpec& b) {
+    if (a.kind != RtspTransportKind::TcpInterleaved ||
+        b.kind != RtspTransportKind::TcpInterleaved) {
+        return false;
+    }
+    return a.interleaved_rtp_ch == b.interleaved_rtp_ch ||
+           a.interleaved_rtp_ch == b.interleaved_rtcp_ch ||
+           a.interleaved_rtcp_ch == b.interleaved_rtp_ch ||
+           a.interleaved_rtcp_ch == b.interleaved_rtcp_ch;
+}
+
 } // namespace
 
 class RtspSession : public MediaSink {
@@ -110,7 +136,8 @@ public:
         state_ = ConnState::Closing;
         CancelIdleTimer();
         CancelUdpTimer();
-        CloseUdpSocket();
+        CancelRtcpSrTimer();
+        CloseUdpSockets();
 
         if (fd_ >= 0) {
             const int closing_fd = fd_;
@@ -220,7 +247,8 @@ public:
         }
         if (state_ == ConnState::Described || state_ == ConnState::Ready) {
             // UDP waits for next live IDR on PLAY instead of bursting a cached GOP in one tick.
-            if (state_ == ConnState::Ready && transport_.kind == RtspTransportKind::UdpUnicast) {
+            if (state_ == ConnState::Ready && video_setup_ &&
+                transport_.kind == RtspTransportKind::UdpUnicast) {
                 return;
             }
             const size_t fbytes = frame->avcc_payload.size();
@@ -249,7 +277,7 @@ public:
             }
             return;
         }
-        if (state_ == ConnState::Playing) {
+        if (state_ == ConnState::Playing && video_setup_) {
             if (waiting_for_idr_) {
                 if (!frame->is_keyframe) {
                     return;
@@ -258,6 +286,16 @@ public:
             }
             (void)SendFrame(*frame);
         }
+    }
+
+    void OnAudioFrame(const AudioFramePtr& frame) override {
+        if (state_ != ConnState::Playing || !audio_setup_ || !g711_packetizer_ || !frame) {
+            return;
+        }
+        if (video_setup_ && waiting_for_idr_) {
+            return;
+        }
+        (void)SendAudioFrame(*frame);
     }
 
     void OnStreamError(int http_status, const char* /*reason*/) override {
@@ -356,7 +394,8 @@ private:
         state_ = ConnState::Draining;
         close_after_flush_ = true;
         CancelUdpTimer();
-        CloseUdpSocket();
+        CancelRtcpSrTimer();
+        CloseUdpSockets();
         ClearPendingGop();
         if (subscribed_) {
             subscribed_ = false;
@@ -371,18 +410,21 @@ private:
         return true;
     }
 
+    bool HasUdpTrack() const {
+        return (video_setup_ && transport_.kind == RtspTransportKind::UdpUnicast) ||
+               (audio_setup_ && audio_transport_.kind == RtspTransportKind::UdpUnicast);
+    }
+
     void ArmUdpTimer() {
         CancelUdpTimer();
-        if (transport_.kind != RtspTransportKind::UdpUnicast ||
-            server_.config_.udp_session_timeout_ms == 0) {
+        if (!HasUdpTrack() || server_.config_.udp_session_timeout_ms == 0) {
             return;
         }
         last_active_ms_ = EventLoop::NowMs();
         const uint64_t timeout = server_.config_.udp_session_timeout_ms;
         const uint64_t interval = std::min<uint64_t>(1000u, std::max<uint64_t>(10u, timeout / 4u));
         udp_timer_id_ = server_.loop_.RunEvery(interval, [this, timeout]() {
-            if (state_ != ConnState::Playing ||
-                transport_.kind != RtspTransportKind::UdpUnicast) {
+            if (state_ != ConnState::Playing || !HasUdpTrack()) {
                 return;
             }
             const uint64_t now = EventLoop::NowMs();
@@ -399,16 +441,63 @@ private:
         }
     }
 
-    void CloseUdpSocket() {
+    void ArmRtcpSrTimer() {
+        CancelRtcpSrTimer();
+        if (server_.config_.rtcp_sr_interval_ms == 0) {
+            return;
+        }
+        rtcp_sr_timer_id_ = server_.loop_.RunEvery(
+            server_.config_.rtcp_sr_interval_ms,
+            [this]() { OnRtcpSrTimer(); });
+    }
+
+    void CancelRtcpSrTimer() {
+        if (rtcp_sr_timer_id_ != 0) {
+            server_.loop_.CancelTimer(rtcp_sr_timer_id_);
+            rtcp_sr_timer_id_ = 0;
+        }
+    }
+
+    void OnRtcpSrTimer() {
+        if (state_ != ConnState::Playing || !has_sr_anchor_) {
+            return;
+        }
+        // Sample NTP wallclock and monotonic clock once so both tracks share an identical SR mapping.
+        const uint64_t now_wall_us = NowWallclockUs();
+        const uint64_t now_mono_us = NowMonotonicUs();
+        if (video_setup_ && video_sr_sent_) {
+            if (!SendTrackRtcpSr(/*is_audio=*/false, now_wall_us, now_mono_us)) {
+                return;
+            }
+        }
+        if (audio_setup_ && audio_sr_sent_) {
+            (void)SendTrackRtcpSr(/*is_audio=*/true, now_wall_us, now_mono_us);
+        }
+    }
+
+    void CloseUdpSockets() {
         if (udp_fd_ >= 0) {
             ::close(udp_fd_);
             udp_fd_ = -1;
         }
         server_rtp_port_ = 0;
+        if (audio_udp_fd_ >= 0) {
+            ::close(audio_udp_fd_);
+            audio_udp_fd_ = -1;
+        }
+        audio_server_rtp_port_ = 0;
     }
 
-    bool OpenUdpSocket() {
-        CloseUdpSocket();
+    bool OpenTrackUdpSocket(int& fd_out,
+                            uint16_t& server_port_out,
+                            sockaddr_in& rtp_peer_out,
+                            sockaddr_in& rtcp_peer_out,
+                            const RtspTransportSpec& spec) {
+        if (fd_out >= 0) {
+            ::close(fd_out);
+            fd_out = -1;
+        }
+        server_port_out = 0;
         int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) {
             return false;
@@ -431,16 +520,17 @@ private:
             ::close(fd);
             return false;
         }
-        udp_fd_ = fd;
-        server_rtp_port_ = ntohs(local.sin_port);
-        udp_peer_addr_ = peer_addr_;
-        udp_peer_addr_.sin_port = htons(transport_.client_rtp_port);
+        fd_out = fd;
+        server_port_out = ntohs(local.sin_port);
+        rtp_peer_out = peer_addr_;
+        rtp_peer_out.sin_port = htons(spec.client_rtp_port);
+        rtcp_peer_out = peer_addr_;
+        rtcp_peer_out.sin_port = htons(spec.client_rtcp_port);
         return true;
     }
 
     std::string SessionHeaderValue() const {
-        if (transport_.kind == RtspTransportKind::UdpUnicast &&
-            server_.config_.udp_session_timeout_ms > 0) {
+        if (HasUdpTrack() && server_.config_.udp_session_timeout_ms > 0) {
             const uint64_t timeout_sec =
                 std::max<uint64_t>(1u, (server_.config_.udp_session_timeout_ms + 999u) / 1000u);
             return session_id_ + ";timeout=" + std::to_string(timeout_sec);
@@ -624,8 +714,12 @@ private:
     }
 
     bool HandleSetup(const RtspRequest& req, uint32_t cseq) {
-        if (state_ != ConnState::Described) {
+        if (state_ != ConnState::Described && state_ != ConnState::Ready) {
             SendResponse(455, cseq);
+            return true;
+        }
+        if (state_ == ConnState::Ready && (session_id_.empty() || req.session != session_id_)) {
+            SendResponse(454, cseq);
             return true;
         }
         const RtspRoute route = RouteRtspUri(req.uri);
@@ -633,10 +727,28 @@ private:
             SendResponse(400, cseq);
             return true;
         }
-        if (route.kind != RtspRouteKind::LiveStream ||
-            route.channel_id != channel_id_ ||
-            (route.track_id.has_value() && *route.track_id != "trackID=0")) {
+        if (route.kind != RtspRouteKind::LiveStream || route.channel_id != channel_id_) {
             SendResponse(404, cseq);
+            return true;
+        }
+
+        const bool is_audio_track = (route.track_id.has_value() && *route.track_id == "trackID=1");
+        const bool is_video_track = (!route.track_id.has_value() || *route.track_id == "trackID=0");
+        if (!is_video_track && !is_audio_track) {
+            SendResponse(404, cseq);
+            return true;
+        }
+        if (is_audio_track) {
+            if (video_config_.audio_codec == AudioCodec::None) {
+                SendResponse(404, cseq);
+                return true;
+            }
+            if (audio_setup_) {
+                SendResponse(455, cseq);
+                return true;
+            }
+        } else if (video_setup_) {
+            SendResponse(455, cseq);
             return true;
         }
 
@@ -646,41 +758,72 @@ private:
             return true;
         }
 
-        transport_ = *parsed_transport;
-        ssrc_ = server_.NextSsrc();
-        session_id_ = server_.NextSessionId();
-        if (video_config_.video_codec == VideoCodec::H265) {
-            h265_packetizer_ = std::make_unique<H265RtpPacketizer>(ssrc_);
-            h264_packetizer_.reset();
-        } else {
-            h264_packetizer_ = std::make_unique<H264RtpPacketizer>(ssrc_);
-            h265_packetizer_.reset();
+        if (is_audio_track && video_setup_ &&
+            InterleavedChannelsOverlap(transport_, *parsed_transport)) {
+            SendResponse(461, cseq);
+            return true;
+        }
+        if (is_video_track && audio_setup_ &&
+            InterleavedChannelsOverlap(audio_transport_, *parsed_transport)) {
+            SendResponse(461, cseq);
+            return true;
+        }
+
+        const uint32_t track_ssrc = server_.NextSsrc();
+        const bool created_session = session_id_.empty();
+        if (created_session) {
+            session_id_ = server_.NextSessionId();
         }
 
         std::string transport_reply;
-        if (transport_.kind == RtspTransportKind::TcpInterleaved) {
+        if (parsed_transport->kind == RtspTransportKind::TcpInterleaved) {
             transport_reply = "RTP/AVP/TCP;unicast;interleaved=" +
-                              std::to_string(transport_.interleaved_rtp_ch) + "-" +
-                              std::to_string(transport_.interleaved_rtcp_ch) +
-                              ";ssrc=" + FormatSsrcHex(ssrc_);
+                              std::to_string(parsed_transport->interleaved_rtp_ch) + "-" +
+                              std::to_string(parsed_transport->interleaved_rtcp_ch) +
+                              ";ssrc=" + FormatSsrcHex(track_ssrc);
         } else {
-            if (!OpenUdpSocket()) {
-                h264_packetizer_.reset();
-                h265_packetizer_.reset();
-                session_id_.clear();
+            int& fd_slot = is_audio_track ? audio_udp_fd_ : udp_fd_;
+            uint16_t& port_slot = is_audio_track ? audio_server_rtp_port_ : server_rtp_port_;
+            sockaddr_in& rtp_peer = is_audio_track ? audio_udp_peer_addr_ : udp_peer_addr_;
+            sockaddr_in& rtcp_peer = is_audio_track ? audio_udp_rtcp_peer_addr_ : udp_rtcp_peer_addr_;
+            if (!OpenTrackUdpSocket(fd_slot, port_slot, rtp_peer, rtcp_peer, *parsed_transport)) {
+                if (created_session) {
+                    session_id_.clear();
+                }
                 SendResponse(500, cseq);
                 return true;
             }
-            ClearPendingGop();
-            const uint16_t srv_rtcp = (server_rtp_port_ < 65535u)
-                                          ? static_cast<uint16_t>(server_rtp_port_ + 1u)
-                                          : server_rtp_port_;
+            const uint16_t srv_rtcp = (port_slot < 65535u)
+                                          ? static_cast<uint16_t>(port_slot + 1u)
+                                          : port_slot;
             transport_reply = "RTP/AVP;unicast;client_port=" +
-                              std::to_string(transport_.client_rtp_port) + "-" +
-                              std::to_string(transport_.client_rtcp_port) +
-                              ";server_port=" + std::to_string(server_rtp_port_) + "-" +
+                              std::to_string(parsed_transport->client_rtp_port) + "-" +
+                              std::to_string(parsed_transport->client_rtcp_port) +
+                              ";server_port=" + std::to_string(port_slot) + "-" +
                               std::to_string(srv_rtcp) +
-                              ";ssrc=" + FormatSsrcHex(ssrc_);
+                              ";ssrc=" + FormatSsrcHex(track_ssrc);
+        }
+
+        if (is_audio_track) {
+            audio_setup_ = true;
+            audio_transport_ = *parsed_transport;
+            audio_ssrc_ = track_ssrc;
+            g711_packetizer_ = std::make_unique<G711RtpPacketizer>(
+                video_config_.audio_codec, audio_ssrc_);
+        } else {
+            video_setup_ = true;
+            transport_ = *parsed_transport;
+            ssrc_ = track_ssrc;
+            if (video_config_.video_codec == VideoCodec::H265) {
+                h265_packetizer_ = std::make_unique<H265RtpPacketizer>(ssrc_);
+                h264_packetizer_.reset();
+            } else {
+                h264_packetizer_ = std::make_unique<H264RtpPacketizer>(ssrc_);
+                h265_packetizer_.reset();
+            }
+            if (transport_.kind == RtspTransportKind::UdpUnicast) {
+                ClearPendingGop();
+            }
         }
 
         state_ = ConnState::Ready;
@@ -716,16 +859,31 @@ private:
 
         const bool replay_gop =
             !was_playing &&
+            video_setup_ &&
             transport_.kind == RtspTransportKind::TcpInterleaved &&
             !pending_gop_.empty();
-        const uint16_t init_seq = h265_packetizer_
-                                      ? h265_packetizer_->next_seq()
-                                      : (h264_packetizer_ ? h264_packetizer_->next_seq() : 0u);
-        std::string rtp_info = "url=" + content_base_ + "trackID=0;seq=" +
-                               std::to_string(init_seq);
-        if (replay_gop) {
-            rtp_info += ";rtptime=" +
-                        std::to_string(static_cast<uint32_t>(pending_gop_.front()->pts_90k));
+
+        std::string rtp_info;
+        if (video_setup_) {
+            const uint16_t init_seq = h265_packetizer_
+                                          ? h265_packetizer_->next_seq()
+                                          : (h264_packetizer_ ? h264_packetizer_->next_seq() : 0u);
+            rtp_info = "url=" + content_base_ + "trackID=0;seq=" + std::to_string(init_seq);
+            if (replay_gop) {
+                rtp_info += ";rtptime=" +
+                            std::to_string(static_cast<uint32_t>(pending_gop_.front()->pts_90k));
+            }
+        }
+        if (audio_setup_) {
+            if (!rtp_info.empty()) {
+                rtp_info += ",";
+            }
+            const uint16_t audio_seq = g711_packetizer_ ? g711_packetizer_->next_seq() : 1u;
+            rtp_info += "url=" + content_base_ + "trackID=1;seq=" + std::to_string(audio_seq);
+            if (replay_gop) {
+                rtp_info += ";rtptime=" +
+                            std::to_string(Pts90kToAudio8k(pending_gop_.front()->pts_90k));
+            }
         }
 
         SendResponse(200, cseq,
@@ -735,23 +893,30 @@ private:
 
         if (!was_playing) {
             ArmUdpTimer();
-            if (transport_.kind == RtspTransportKind::UdpUnicast) {
-                // Skip single-tick GOP burst over UDP so kernel UDP buffers never overflow; wait for next live IDR.
-                ClearPendingGop();
-                waiting_for_idr_ = true;
-            } else {
-                auto gop = std::move(pending_gop_);
-                ClearPendingGop();
-                if (gop.empty()) {
+            ArmRtcpSrTimer();
+            if (video_setup_) {
+                if (transport_.kind == RtspTransportKind::UdpUnicast) {
+                    // Skip single-tick GOP burst over UDP so kernel UDP buffers never overflow; wait for next live IDR.
+                    ClearPendingGop();
                     waiting_for_idr_ = true;
                 } else {
-                    waiting_for_idr_ = false;
-                    for (const auto& f : gop) {
-                        if (!SendFrame(*f)) {
-                            return false; // Slow-client disconnect destroyed this session.
+                    auto gop = std::move(pending_gop_);
+                    ClearPendingGop();
+                    if (gop.empty()) {
+                        waiting_for_idr_ = true;
+                    } else {
+                        waiting_for_idr_ = false;
+                        for (size_t i = 0; i < gop.size(); ++i) {
+                            const bool is_last_cached = (i + 1 == gop.size());
+                            if (!SendFrame(*gop[i], /*allow_initial_sr=*/is_last_cached)) {
+                                return false; // Slow-client disconnect destroyed this session.
+                            }
                         }
                     }
                 }
+            } else {
+                ClearPendingGop();
+                waiting_for_idr_ = false;
             }
         }
         return true;
@@ -776,14 +941,79 @@ private:
         return BeginCloseAfterFlush();
     }
 
+    bool SendTrackRtcpSr(bool is_audio, uint64_t now_wall_us, uint64_t now_mono_us) {
+        if (state_ != ConnState::Playing || !has_sr_anchor_) {
+            return state_ != ConnState::Closing;
+        }
+        const uint64_t elapsed_us =
+            (now_mono_us >= sr_anchor_mono_us_) ? (now_mono_us - sr_anchor_mono_us_) : 0ULL;
+        const int64_t elapsed_90k =
+            static_cast<int64_t>((elapsed_us / 1000000ULL) * 90000ULL +
+                                 ((elapsed_us % 1000000ULL) * 90ULL) / 1000ULL);
+        const int64_t cur_pts_90k = sr_anchor_pts_90k_ + elapsed_90k;
+
+        RtcpSrParams params;
+        params.wallclock_us = now_wall_us;
+        if (is_audio) {
+            if (!audio_setup_ || !g711_packetizer_) {
+                return true;
+            }
+            params.ssrc = audio_ssrc_;
+            params.rtp_timestamp = Pts90kToAudio8k(cur_pts_90k);
+            params.packet_count = g711_packetizer_->packets_sent();
+            params.octet_count = g711_packetizer_->octets_sent();
+        } else {
+            if (!video_setup_) {
+                return true;
+            }
+            params.ssrc = ssrc_;
+            params.rtp_timestamp = static_cast<uint32_t>(static_cast<uint64_t>(cur_pts_90k) & 0xFFFFFFFFULL);
+            params.packet_count = video_packets_sent_;
+            params.octet_count = video_octets_sent_;
+        }
+
+        const auto sr = BuildRtcpSr(params);
+        const RtspTransportSpec& spec = is_audio ? audio_transport_ : transport_;
+        if (spec.kind == RtspTransportKind::TcpInterleaved) {
+            std::vector<uint8_t> framed;
+            if (!AppendRtspInterleavedFrame(framed, spec.interleaved_rtcp_ch, sr.data(), sr.size())) {
+                return true;
+            }
+            return EnqueueBytes(std::move(framed), true);
+        }
+
+        const int ufd = is_audio ? audio_udp_fd_ : udp_fd_;
+        const sockaddr_in& rtcp_peer = is_audio ? audio_udp_rtcp_peer_addr_ : udp_rtcp_peer_addr_;
+        if (ufd >= 0) {
+            (void)::sendto(ufd,
+                           sr.data(),
+                           sr.size(),
+                           0,
+                           reinterpret_cast<const sockaddr*>(&rtcp_peer),
+                           sizeof(rtcp_peer));
+        }
+        return true;
+    }
+
     // Returns false if this session was closed/destroyed (e.g. slow-client disconnect).
-    bool SendFrame(const MediaFrame& frame) {
-        if (state_ != ConnState::Playing || (!h264_packetizer_ && !h265_packetizer_)) {
+    bool SendFrame(const MediaFrame& frame, bool allow_initial_sr = true) {
+        if (state_ != ConnState::Playing || !video_setup_ ||
+            (!h264_packetizer_ && !h265_packetizer_)) {
             return state_ != ConnState::Closing;
         }
 
+        // Refresh monotonic anchor on every emitted video frame so SR never drifts or locks to stale gop[0].
+        const uint64_t now_mono_us = NowMonotonicUs();
+        has_sr_anchor_ = true;
+        sr_anchor_mono_us_ = now_mono_us;
+        sr_anchor_pts_90k_ = frame.pts_90k;
+
         bool slow_overflow = false;
         auto emit_rtp = [this, &slow_overflow](const uint8_t* rtp_data, size_t rtp_len) -> bool {
+            ++video_packets_sent_;
+            if (rtp_len > 12u) {
+                video_octets_sent_ += static_cast<uint32_t>(rtp_len - 12u);
+            }
             if (transport_.kind == RtspTransportKind::TcpInterleaved) {
                 std::vector<uint8_t> framed;
                 if (!AppendRtspInterleavedFrame(
@@ -822,6 +1052,66 @@ private:
         if (slow_overflow) {
             server_.CloseSession(fd_, RtspServer::CloseReason::SlowClient);
             return false;
+        }
+        if (allow_initial_sr && !video_sr_sent_ && video_packets_sent_ > 0) {
+            video_sr_sent_ = true;
+            if (!SendTrackRtcpSr(/*is_audio=*/false, NowWallclockUs(), now_mono_us)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool SendAudioFrame(const AudioFrame& frame) {
+        if (state_ != ConnState::Playing || !audio_setup_ || !g711_packetizer_) {
+            return state_ != ConnState::Closing;
+        }
+        const uint64_t now_mono_us = NowMonotonicUs();
+        if (!has_sr_anchor_ || !video_setup_) {
+            has_sr_anchor_ = true;
+            sr_anchor_mono_us_ = now_mono_us;
+            sr_anchor_pts_90k_ = frame.pts_90k;
+        }
+
+        bool slow_overflow = false;
+        auto emit_rtp = [this, &slow_overflow](const uint8_t* rtp_data, size_t rtp_len) -> bool {
+            if (audio_transport_.kind == RtspTransportKind::TcpInterleaved) {
+                std::vector<uint8_t> framed;
+                if (!AppendRtspInterleavedFrame(
+                        framed, audio_transport_.interleaved_rtp_ch, rtp_data, rtp_len)) {
+                    return true;
+                }
+                if (queued_bytes_ + framed.size() > server_.config_.slow_client_max_bytes) {
+                    slow_overflow = true;
+                    return false;
+                }
+                queued_bytes_ += framed.size();
+                send_queue_.push_back(std::move(framed));
+                UpdateEpollMask(EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+                return true;
+            }
+
+            if (audio_udp_fd_ >= 0) {
+                (void)::sendto(audio_udp_fd_,
+                               rtp_data,
+                               rtp_len,
+                               0,
+                               reinterpret_cast<const sockaddr*>(&audio_udp_peer_addr_),
+                               sizeof(audio_udp_peer_addr_));
+            }
+            return true;
+        };
+
+        (void)g711_packetizer_->PacketizeFrame(frame, emit_rtp);
+        if (slow_overflow) {
+            server_.CloseSession(fd_, RtspServer::CloseReason::SlowClient);
+            return false;
+        }
+        if (!audio_sr_sent_ && g711_packetizer_->packets_sent() > 0) {
+            audio_sr_sent_ = true;
+            if (!SendTrackRtcpSr(/*is_audio=*/true, NowWallclockUs(), now_mono_us)) {
+                return false;
+            }
         }
         return true;
     }
@@ -910,6 +1200,7 @@ private:
     std::string content_base_;
     std::string session_id_;
     uint32_t pending_describe_cseq_{0};
+    bool video_setup_{false};
     uint32_t ssrc_{0};
     RtspTransportSpec transport_;
     std::unique_ptr<H264RtpPacketizer> h264_packetizer_;
@@ -917,6 +1208,26 @@ private:
     int udp_fd_{-1};
     uint16_t server_rtp_port_{0};
     sockaddr_in udp_peer_addr_{};
+    sockaddr_in udp_rtcp_peer_addr_{};
+    uint32_t video_packets_sent_{0};
+    uint32_t video_octets_sent_{0};
+    bool video_sr_sent_{false};
+
+    bool audio_setup_{false};
+    uint32_t audio_ssrc_{0};
+    RtspTransportSpec audio_transport_;
+    std::unique_ptr<G711RtpPacketizer> g711_packetizer_;
+    int audio_udp_fd_{-1};
+    uint16_t audio_server_rtp_port_{0};
+    sockaddr_in audio_udp_peer_addr_{};
+    sockaddr_in audio_udp_rtcp_peer_addr_{};
+    bool audio_sr_sent_{false};
+
+    bool has_sr_anchor_{false};
+    uint64_t sr_anchor_mono_us_{0};
+    int64_t sr_anchor_pts_90k_{0};
+    TimerId rtcp_sr_timer_id_{0};
+
     bool subscribed_{false};
     bool stream_ready_{false};
     bool waiting_for_idr_{false};

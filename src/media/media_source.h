@@ -41,6 +41,13 @@ public:
 
     void SetAudioCodec(AudioCodec codec);
 
+    // Forwards live audio frames to ready sinks via OnAudioFrame without entering video GOP cache.
+    void PushAudioFrame(AudioCodec codec,
+                        int64_t pts_ms,
+                        int64_t pts_90k,
+                        const uint8_t* data,
+                        size_t len);
+
     // Notifies all registered sinks and clears sink list safely (re-entrancy safe).
     void NotifyError(int http_status, const char* reason);
 

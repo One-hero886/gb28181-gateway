@@ -24,6 +24,7 @@ struct RtspServerConfig {
     size_t max_request_body_bytes{kDefaultMaxRtspBodyBytes};
     uint64_t idle_setup_timeout_ms{10000};
     uint64_t udp_session_timeout_ms{60000};
+    uint64_t rtcp_sr_interval_ms{5000};
 };
 
 class RtspSession;

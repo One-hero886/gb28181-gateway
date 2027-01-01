@@ -36,6 +36,13 @@ struct PsVideoFrame {
     std::vector<uint8_t> annexb_data;
 };
 
+struct PsAudioFrame {
+    PsCodecType codec{PsCodecType::Unknown};
+    int64_t pts_90k{0};
+    int64_t pts_ms{0};
+    std::vector<uint8_t> payload;
+};
+
 struct PsDemuxStats {
     uint64_t pack_headers{0};
     uint64_t system_headers{0};
@@ -45,15 +52,19 @@ struct PsDemuxStats {
     uint64_t audio_pes_packets{0};
     uint64_t ignored_non_h264_pes{0};
     uint64_t assembled_frames{0};
+    uint64_t audio_frames{0};
     uint64_t buffer_overflows{0};
 };
 
 class PsDemuxer {
 public:
     static constexpr size_t kMaxBufferBytes = 16 * 1024 * 1024;
+    static constexpr size_t kG711FrameBytes = 160;
+    static constexpr int64_t kG711FrameDuration90k = 1800; // 20ms @ 90kHz
     using VideoFrameCallback = std::function<void(const PsVideoFrame&)>;
+    using AudioFrameCallback = std::function<void(const PsAudioFrame&)>;
 
-    explicit PsDemuxer(VideoFrameCallback cb);
+    explicit PsDemuxer(VideoFrameCallback cb, AudioFrameCallback audio_cb = nullptr);
     ~PsDemuxer();
 
     PsDemuxer(const PsDemuxer&) = delete;
@@ -97,18 +108,30 @@ private:
     size_t ParseBuffer(bool flush_all);
     bool ParsePsm(const uint8_t* p, size_t total_len);
     bool ParseVideoPes(uint8_t stream_id, const uint8_t* p, size_t total_len);
+    bool ParseAudioPes(uint8_t stream_id, const uint8_t* p, size_t total_len);
     int64_t UnwrapTimestamp33(int64_t raw_dts_33);
+    int64_t UnwrapAudioTimestamp33(int64_t raw_pts_33);
+    void DeliverPendingAudioFrames();
     void ScanNewNalus();
     void ScanNewAuBoundaries(bool flush_all);
     void ExtractAccessUnits(bool flush_all);
     void ClearEsState(bool keep_tail_for_resync);
 
     VideoFrameCallback on_video_frame_;
+    AudioFrameCallback on_audio_frame_;
     std::vector<uint8_t> buffer_;
     size_t zero_len_pes_scan_pos_{0};
     std::unordered_map<uint8_t, PsCodecType> stream_map_;
     std::optional<uint8_t> active_video_stream_id_;
     PsCodecType active_video_codec_{PsCodecType::H264};
+    std::optional<uint8_t> active_audio_stream_id_;
+    PsCodecType active_audio_codec_{PsCodecType::Unknown};
+    std::vector<uint8_t> audio_buf_;
+    bool has_audio_pts_ref_{false};
+    int64_t last_audio_pts_unwrapped_{0};
+    bool has_audio_next_pts_{false};
+    int64_t next_audio_pts_90k_{0};
+    std::vector<PsAudioFrame> pending_audio_frames_;
     PsDemuxStats stats_;
 
     std::vector<uint8_t> es_buf_;

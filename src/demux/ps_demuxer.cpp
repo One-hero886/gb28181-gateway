@@ -127,7 +127,8 @@ bool ParsePsProgramStreamMap(const uint8_t* p,
     return true;
 }
 
-PsDemuxer::PsDemuxer(VideoFrameCallback cb) : on_video_frame_(std::move(cb)) {}
+PsDemuxer::PsDemuxer(VideoFrameCallback cb, AudioFrameCallback audio_cb)
+    : on_video_frame_(std::move(cb)), on_audio_frame_(std::move(audio_cb)) {}
 
 PsDemuxer::~PsDemuxer() {
     if (destroyed_flag_) {
@@ -173,9 +174,30 @@ void PsDemuxer::Feed(const uint8_t* data, size_t len) {
         zero_len_pes_scan_pos_ = 0;
     }
 
+    bool destroyed = false;
+    bool* prev_flag = destroyed_flag_;
+    destroyed_flag_ = &destroyed;
+    const uint64_t gen = reset_gen_;
+
     if (es_base_offset_ + es_buf_.size() != prev_es_end) {
         ExtractAccessUnits(/*flush_all=*/false);
+        if (destroyed) {
+            if (prev_flag) {
+                *prev_flag = true;
+            }
+            return;
+        }
     }
+    if (reset_gen_ == gen && !pending_audio_frames_.empty()) {
+        DeliverPendingAudioFrames();
+        if (destroyed) {
+            if (prev_flag) {
+                *prev_flag = true;
+            }
+            return;
+        }
+    }
+    destroyed_flag_ = prev_flag;
 }
 
 void PsDemuxer::Flush() {
@@ -186,7 +208,28 @@ void PsDemuxer::Flush() {
     buffer_.clear();
     zero_len_pes_scan_pos_ = 0;
 
+    bool destroyed = false;
+    bool* prev_flag = destroyed_flag_;
+    destroyed_flag_ = &destroyed;
+    const uint64_t gen = reset_gen_;
+
     ExtractAccessUnits(/*flush_all=*/true);
+    if (destroyed) {
+        if (prev_flag) {
+            *prev_flag = true;
+        }
+        return;
+    }
+    if (reset_gen_ == gen && !pending_audio_frames_.empty()) {
+        DeliverPendingAudioFrames();
+        if (destroyed) {
+            if (prev_flag) {
+                *prev_flag = true;
+            }
+            return;
+        }
+    }
+    destroyed_flag_ = prev_flag;
 }
 
 void PsDemuxer::Reset() {
@@ -196,6 +239,14 @@ void PsDemuxer::Reset() {
     stream_map_.clear();
     active_video_stream_id_.reset();
     active_video_codec_ = PsCodecType::H264;
+    active_audio_stream_id_.reset();
+    active_audio_codec_ = PsCodecType::Unknown;
+    audio_buf_.clear();
+    has_audio_pts_ref_ = false;
+    last_audio_pts_unwrapped_ = 0;
+    has_audio_next_pts_ = false;
+    next_audio_pts_90k_ = 0;
+    pending_audio_frames_.clear();
     stats_ = PsDemuxStats{};
     ClearEsState(/*keep_tail_for_resync=*/false);
     es_base_offset_ = 0;
@@ -331,7 +382,7 @@ size_t PsDemuxer::ParseBuffer(bool flush_all) {
         } else if (is_video_pes) {
             ParseVideoPes(stream_id, data + pos, total_len);
         } else if (is_audio_pes) {
-            stats_.audio_pes_packets++;
+            ParseAudioPes(stream_id, data + pos, total_len);
         }
 
         pos += total_len;
@@ -382,12 +433,154 @@ PsCodecType PsDemuxer::detected_audio_codec() const {
 int64_t PsDemuxer::UnwrapTimestamp33(int64_t raw_dts_33) {
     if (!has_dts_ref_) {
         has_dts_ref_ = true;
-        last_dts_unwrapped_ = raw_dts_33;
-        return raw_dts_33;
+        if (has_audio_pts_ref_) {
+            const int64_t ref_raw = last_audio_pts_unwrapped_ & (kPtsMod - 1);
+            last_dts_unwrapped_ = std::max<int64_t>(
+                0, last_audio_pts_unwrapped_ + WrapDiff33(raw_dts_33 - ref_raw));
+        } else {
+            last_dts_unwrapped_ = raw_dts_33;
+        }
+        return last_dts_unwrapped_;
     }
     const int64_t last_raw = last_dts_unwrapped_ & (kPtsMod - 1);
     last_dts_unwrapped_ += WrapDiff33(raw_dts_33 - last_raw);
     return last_dts_unwrapped_;
+}
+
+int64_t PsDemuxer::UnwrapAudioTimestamp33(int64_t raw_pts_33) {
+    if (!has_audio_pts_ref_) {
+        has_audio_pts_ref_ = true;
+        if (has_dts_ref_) {
+            const int64_t ref_raw = last_dts_unwrapped_ & (kPtsMod - 1);
+            last_audio_pts_unwrapped_ = std::max<int64_t>(
+                0, last_dts_unwrapped_ + WrapDiff33(raw_pts_33 - ref_raw));
+        } else {
+            last_audio_pts_unwrapped_ = raw_pts_33;
+        }
+        return last_audio_pts_unwrapped_;
+    }
+    const int64_t last_raw = last_audio_pts_unwrapped_ & (kPtsMod - 1);
+    last_audio_pts_unwrapped_ += WrapDiff33(raw_pts_33 - last_raw);
+    return last_audio_pts_unwrapped_;
+}
+
+bool PsDemuxer::ParseAudioPes(uint8_t stream_id, const uint8_t* p, size_t total_len) {
+    stats_.audio_pes_packets++;
+    if (total_len < 9 || (p[6] & 0xC0) != 0x80) {
+        return false;
+    }
+
+    // Without PSM declaration (or non-G.711 audio stream_type), ignore audio per v3 spec.
+    const auto it = stream_map_.find(stream_id);
+    if (it == stream_map_.end() ||
+        (it->second != PsCodecType::G711A && it->second != PsCodecType::G711U)) {
+        return false;
+    }
+    if (active_audio_stream_id_.has_value() && *active_audio_stream_id_ != stream_id) {
+        return false;
+    }
+
+    const uint8_t pts_dts_flags = (p[7] >> 6) & 0x03;
+    const uint8_t hdr_data_len = p[8];
+    const size_t payload_offset = 9u + static_cast<size_t>(hdr_data_len);
+    if (payload_offset > total_len) {
+        return false;
+    }
+
+    if (active_audio_stream_id_.has_value() && active_audio_codec_ != it->second) {
+        audio_buf_.clear();
+        has_audio_next_pts_ = false;
+    }
+    active_audio_stream_id_ = stream_id;
+    active_audio_codec_ = it->second;
+
+    const uint8_t* payload = p + payload_offset;
+    const size_t payload_len = total_len - payload_offset;
+    if (payload_len == 0) {
+        return true;
+    }
+
+    std::optional<int64_t> pes_pts_90k;
+    if ((pts_dts_flags == 0x02 || pts_dts_flags == 0x03) && hdr_data_len >= 5) {
+        const auto raw_pts = ParsePesTimestamp(p + 9, total_len - 9);
+        if (raw_pts.has_value()) {
+            pes_pts_90k = UnwrapAudioTimestamp33(*raw_pts);
+        }
+    }
+
+    if (pes_pts_90k.has_value()) {
+        if (audio_buf_.empty()) {
+            next_audio_pts_90k_ = *pes_pts_90k;
+            has_audio_next_pts_ = true;
+        } else {
+            const int64_t buffered_ticks =
+                static_cast<int64_t>((static_cast<uint64_t>(audio_buf_.size()) * 90000ULL) / 8000ULL);
+            if (!has_audio_next_pts_) {
+                next_audio_pts_90k_ = std::max<int64_t>(0, *pes_pts_90k - buffered_ticks);
+                has_audio_next_pts_ = true;
+            } else {
+                const int64_t expected_pts = next_audio_pts_90k_ + buffered_ticks;
+                const int64_t drift = *pes_pts_90k - expected_pts;
+                if (drift > kG711FrameDuration90k || drift < -kG711FrameDuration90k) {
+                    // Silence gap / RTP loss discontinuity: discard stale <160B fragment and re-anchor.
+                    audio_buf_.clear();
+                    next_audio_pts_90k_ = *pes_pts_90k;
+                }
+            }
+        }
+    }
+
+    audio_buf_.insert(audio_buf_.end(), payload, payload + payload_len);
+
+    size_t consumed = 0;
+    while (audio_buf_.size() - consumed >= kG711FrameBytes) {
+        PsAudioFrame frame;
+        frame.codec = active_audio_codec_;
+        frame.pts_90k = has_audio_next_pts_ ? next_audio_pts_90k_ : 0;
+        frame.pts_ms = frame.pts_90k / 90;
+        frame.payload.assign(audio_buf_.begin() + static_cast<std::ptrdiff_t>(consumed),
+                             audio_buf_.begin() + static_cast<std::ptrdiff_t>(consumed + kG711FrameBytes));
+        consumed += kG711FrameBytes;
+        if (has_audio_next_pts_) {
+            next_audio_pts_90k_ += kG711FrameDuration90k;
+        }
+        stats_.audio_frames++;
+        pending_audio_frames_.push_back(std::move(frame));
+    }
+
+    if (consumed > 0) {
+        audio_buf_.erase(audio_buf_.begin(), audio_buf_.begin() + static_cast<std::ptrdiff_t>(consumed));
+    }
+    return true;
+}
+
+void PsDemuxer::DeliverPendingAudioFrames() {
+    auto ready = std::move(pending_audio_frames_);
+    pending_audio_frames_.clear();
+    if (!on_audio_frame_ || ready.empty()) {
+        return;
+    }
+
+    bool destroyed = false;
+    bool* prev_flag = destroyed_flag_;
+    destroyed_flag_ = &destroyed;
+    const uint64_t gen = reset_gen_;
+    auto cb = on_audio_frame_;
+
+    for (const auto& frame : ready) {
+        cb(frame);
+        if (destroyed) {
+            if (prev_flag) {
+                *prev_flag = true;
+            }
+            return;
+        }
+        if (reset_gen_ != gen) {
+            destroyed_flag_ = prev_flag;
+            return;
+        }
+    }
+    destroyed_flag_ = prev_flag;
 }
 
 bool PsDemuxer::ParseVideoPes(uint8_t stream_id, const uint8_t* p, size_t total_len) {

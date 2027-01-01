@@ -37,14 +37,18 @@ void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
     out.insert(out.end(), b, b + 4);
 }
 
-void AppendVideoTagHeader(std::vector<uint8_t>& out, uint32_t data_size, uint32_t dts_ms) {
-    out.push_back(0x09u); // TagType = Video
+void AppendTagHeader(std::vector<uint8_t>& out, uint8_t tag_type, uint32_t data_size, uint32_t dts_ms) {
+    out.push_back(tag_type);
     AppendBe24(out, data_size);
     AppendBe24(out, dts_ms & 0xFFFFFFu);
     out.push_back(static_cast<uint8_t>((dts_ms >> 24) & 0xFFu)); // TimestampExtended
     out.push_back(0x00u); // StreamID[0..2] = 0
     out.push_back(0x00u);
     out.push_back(0x00u);
+}
+
+void AppendVideoTagHeader(std::vector<uint8_t>& out, uint32_t data_size, uint32_t dts_ms) {
+    AppendTagHeader(out, 0x09u, data_size, dts_ms);
 }
 
 int32_t ClampCts(int64_t raw_cts) {
@@ -73,14 +77,55 @@ FlvTimestamps FlvTimestampNormalizer::Normalize(int64_t pts_ms, int64_t dts_ms) 
     return ts;
 }
 
-std::vector<uint8_t> BuildFlvHeader() {
+uint32_t FlvTimestampNormalizer::NormalizeAudio(int64_t pts_ms) {
+    if (!has_base_) {
+        return 0u;
+    }
+    if (pts_ms > base_dts_ms_) {
+        const uint64_t delta = static_cast<uint64_t>(pts_ms - base_dts_ms_);
+        const uint32_t candidate = static_cast<uint32_t>(
+            std::min<uint64_t>(delta, std::numeric_limits<uint32_t>::max()));
+        if (candidate > last_audio_dts_ms_) {
+            last_audio_dts_ms_ = candidate;
+        }
+    }
+    return last_audio_dts_ms_;
+}
+
+std::vector<uint8_t> BuildFlvHeader(bool has_audio) {
     return {
         0x46u, 0x4Cu, 0x56u, // "FLV"
         0x01u,               // Version 1
-        0x01u,               // Flags: video only
+        static_cast<uint8_t>(has_audio ? 0x05u : 0x01u), // Flags: video(+audio)
         0x00u, 0x00u, 0x00u, 0x09u, // DataOffset = 9
         0x00u, 0x00u, 0x00u, 0x00u  // PreviousTagSize0 = 0
     };
+}
+
+std::vector<uint8_t> BuildG711AudioTag(AudioCodec codec,
+                                       uint32_t dts_ms,
+                                       const uint8_t* payload,
+                                       size_t len) {
+    if (payload == nullptr || len == 0 || len > kMaxFlvDataSize - 1u) {
+        return {};
+    }
+    uint8_t sound_hdr = 0;
+    if (codec == AudioCodec::G711A) {
+        sound_hdr = 0x72u; // SoundFormat=7 (G.711 A-law), Rate=0, Size=1 (16-bit), Type=0 (mono)
+    } else if (codec == AudioCodec::G711U) {
+        sound_hdr = 0x82u; // SoundFormat=8 (G.711 mu-law), Rate=0, Size=1 (16-bit), Type=0 (mono)
+    } else {
+        return {};
+    }
+
+    const size_t data_size = 1u + len;
+    std::vector<uint8_t> out;
+    out.reserve(kFlvTagHeaderSize + data_size + 4u);
+    AppendTagHeader(out, 0x08u, static_cast<uint32_t>(data_size), dts_ms);
+    out.push_back(sound_hdr);
+    out.insert(out.end(), payload, payload + len);
+    AppendBe32(out, static_cast<uint32_t>(kFlvTagHeaderSize + data_size));
+    return out;
 }
 
 std::vector<uint8_t> BuildAvcSequenceHeaderTag(const std::vector<uint8_t>& sps,

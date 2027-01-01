@@ -43,6 +43,7 @@ struct HttpRoute {
     HttpRouteKind kind{HttpRouteKind::NotFound};
     std::string device_id;
     std::optional<RtpTransportMode> transport_override;
+    bool enable_audio{false};
 };
 
 // Incremental HTTP/1.1 request-header parser: handles partial TCP reads and rejects oversized/malformed headers.

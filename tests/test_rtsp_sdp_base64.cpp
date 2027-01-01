@@ -109,13 +109,38 @@ void TestBuildRtspSdpFixedFixture() {
     EXPECT_TRUE(h265_sdp.find("H264") == std::string::npos);
     EXPECT_TRUE(h265_sdp.find("sprop-parameter-sets") == std::string::npos);
 
-    // H.264 VideoConfig overload produces identical SDP to the v2 6-arg overload
+    // H.264 VideoConfig overload produces identical SDP to the v2 6-arg overload (no m=audio)
     gb28181::VideoConfig h264_cfg;
     h264_cfg.video_codec = gb28181::VideoCodec::H264;
+    h264_cfg.audio_codec = gb28181::AudioCodec::None;
     h264_cfg.sps = sps;
     h264_cfg.pps = pps;
     EXPECT_EQ(gb28181::BuildRtspSdp("34020000001310000001", "123.57.71.72", h264_cfg, 96, "trackID=0"),
               sdp);
+    EXPECT_TRUE(h265_sdp.find("m=audio") == std::string::npos);
+    EXPECT_TRUE(h265_sdp.find("trackID=1") == std::string::npos);
+
+    // Ticket 14 Cycle 2: Dual-track SDP (H.264+PCMA, H.265+PCMA, H.265+PCMU)
+    gb28181::VideoConfig h264_pcma = h264_cfg;
+    h264_pcma.audio_codec = gb28181::AudioCodec::G711A;
+    const std::string sdp_h264_pcma =
+        gb28181::BuildRtspSdp("34020000001310000001", "123.57.71.72", h264_pcma, 96, "trackID=0");
+    EXPECT_EQ(sdp_h264_pcma,
+              sdp + "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:trackID=1\r\n");
+
+    gb28181::VideoConfig h265_pcma = h265_cfg;
+    h265_pcma.audio_codec = gb28181::AudioCodec::G711A;
+    const std::string sdp_h265_pcma =
+        gb28181::BuildRtspSdp("34020000001310000001", "123.57.71.72", h265_pcma, 96, "trackID=0");
+    EXPECT_EQ(sdp_h265_pcma,
+              h265_sdp + "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:trackID=1\r\n");
+
+    gb28181::VideoConfig h265_pcmu = h265_cfg;
+    h265_pcmu.audio_codec = gb28181::AudioCodec::G711U;
+    const std::string sdp_h265_pcmu =
+        gb28181::BuildRtspSdp("34020000001310000001", "123.57.71.72", h265_pcmu, 96, "trackID=0");
+    EXPECT_EQ(sdp_h265_pcmu,
+              h265_sdp + "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:trackID=1\r\n");
 }
 
 // 3. 90kHz pts_90k/dts_90k passthrough (exact non-ms ticks, B-frame, v1 default fallback, PsDemuxer wrap)

@@ -824,7 +824,8 @@ std::vector<DepacketizedNalu> DepacketizeRfc6184(const std::vector<std::vector<u
     bool in_fua = false;
     for (const auto& raw : rtp_pkts) {
         gb28181::RtpPacketView view;
-        if (!gb28181::ParseRtpPacket(raw.data(), raw.size(), view) || view.payload_len == 0) {
+        if (!gb28181::ParseRtpPacket(raw.data(), raw.size(), view) ||
+            view.payload_type != 96u || view.payload_len == 0) {
             continue;
         }
         const uint8_t b0 = view.payload[0];
@@ -984,8 +985,12 @@ void TestRtspTcpInterleavedPlayFuaRtcpAndErrors() {
                                    MakeAnnexB({kP3}), false);
                 pushed_live_p = true;
             }
-            // Wait until we receive SPS + PPS + 3 FU-A fragments + P1 + P2 (at least 7 RTP packets)
-            if (parsed.interleaved.size() >= 7) {
+            // Wait until we receive SPS + PPS + 3 FU-A fragments + P1 + P2 (at least 7 RTP packets on ch 0)
+            size_t ch0_count = 0;
+            for (const auto& item : parsed.interleaved) {
+                if (item.first == 0) ++ch0_count;
+            }
+            if (ch0_count >= 7) {
                 // Inject inbound '$' RTCP frame followed by GET_PARAMETER, then another '$' + TEARDOWN
                 std::string rtcp_and_cmds;
                 rtcp_and_cmds.push_back('$');
@@ -1036,8 +1041,16 @@ void TestRtspTcpInterleavedPlayFuaRtcpAndErrors() {
 
     std::vector<std::vector<uint8_t>> rtp_ch0;
     for (const auto& item : parsed.interleaved) {
-        EXPECT_EQ(item.first, 0);
-        rtp_ch0.push_back(item.second);
+        if (item.first == 0) {
+            rtp_ch0.push_back(item.second);
+        } else {
+            EXPECT_EQ(item.first, 1);
+            EXPECT_EQ(item.second.size(), 28u);
+            if (item.second.size() >= 2u) {
+                EXPECT_EQ(item.second[0], 0x80u);
+                EXPECT_EQ(item.second[1], 0xC8u);
+            }
+        }
     }
     const auto nalus = DepacketizeRfc6184(rtp_ch0);
     EXPECT_TRUE(nalus.size() >= 5u);
@@ -1203,7 +1216,9 @@ void TestRtspTcpSlowClientIsolation() {
 
         if (target_burst > 0 && pushed_burst == target_burst) {
             std::vector<std::vector<uint8_t>> fast_pkts;
-            for (const auto& item : fast_parsed.interleaved) fast_pkts.push_back(item.second);
+            for (const auto& item : fast_parsed.interleaved) {
+                if (item.first == 0) fast_pkts.push_back(item.second);
+            }
             const auto nalus = DepacketizeRfc6184(fast_pkts);
             // Expect SPS + PPS + IDR + init P + (target_burst - 1) flushed burst P frames
             if (nalus.size() >= static_cast<size_t>(3 + target_burst)) {
@@ -1223,7 +1238,9 @@ void TestRtspTcpSlowClientIsolation() {
     EXPECT_TRUE(!fast_eof);
 
     std::vector<std::vector<uint8_t>> fast_pkts;
-    for (const auto& item : fast_parsed.interleaved) fast_pkts.push_back(item.second);
+    for (const auto& item : fast_parsed.interleaved) {
+        if (item.first == 0) fast_pkts.push_back(item.second);
+    }
     const auto nalus = DepacketizeRfc6184(fast_pkts);
     EXPECT_TRUE(nalus.size() >= static_cast<size_t>(3 + target_burst));
 
@@ -1776,7 +1793,9 @@ void TestMultiProtocolConcurrentShareSingleInviteAndTeardown() {
     EXPECT_TRUE(flv_raw.find("FLV\x01") != std::string::npos);
 
     std::vector<std::vector<uint8_t>> tcp_pkts;
-    for (const auto& item : tcp_parsed.interleaved) tcp_pkts.push_back(item.second);
+    for (const auto& item : tcp_parsed.interleaved) {
+        if (item.first == 0) tcp_pkts.push_back(item.second);
+    }
     const auto tcp_nalus = DepacketizeRfc6184(tcp_pkts);
     const auto udp_nalus = DepacketizeRfc6184(udp_pkts);
     bool tcp_saw_idr = false, tcp_saw_after_flv = false;
@@ -1999,7 +2018,9 @@ void TestBlocker2UdpSkipsPendingGopAndPendingGopCapAndSpsChange() {
     EXPECT_TRUE(!udp_saw_idr1 && !udp_saw_prep && udp_saw_idr2);
 
     std::vector<std::vector<uint8_t>> cap_pkts;
-    for (const auto& item : cap_parsed.interleaved) cap_pkts.push_back(item.second);
+    for (const auto& item : cap_parsed.interleaved) {
+        if (item.first == 0) cap_pkts.push_back(item.second);
+    }
     const auto cap_nalus = DepacketizeRfc6184(cap_pkts);
     bool cap_saw_idr1 = false, cap_saw_idr2 = false;
     for (const auto& n : cap_nalus) {
@@ -2059,7 +2080,9 @@ void TestBlocker2UdpSkipsPendingGopAndPendingGopCapAndSpsChange() {
     loop.CancelTimer(guard2);
 
     std::vector<std::vector<uint8_t>> sps_pkts;
-    for (const auto& item : sps_parsed.interleaved) sps_pkts.push_back(item.second);
+    for (const auto& item : sps_parsed.interleaved) {
+        if (item.first == 0) sps_pkts.push_back(item.second);
+    }
     const auto sps_nalus = DepacketizeRfc6184(sps_pkts);
     EXPECT_TRUE(sps_nalus.size() >= 3u);
     if (sps_nalus.size() >= 3u) {
@@ -2639,6 +2662,701 @@ void TestRtspH265TcpFuUdpNextIrapSlowClientAndTeardown() {
     sip.Stop();
 }
 
+// 15. Ticket 14 Cycle 3: RTSP dual-track (trackID=0 H.265 + trackID=1 G.711A) over TCP Interleaved
+//     + UDP dual sockets + concurrent video-only client + periodic 28B RTCP SR + 404/461 errors + teardown.
+void TestRtspDualTrackAudioAndPeriodicRtcpSr() {
+    const std::vector<uint8_t> psm_h265_pcma = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x24, 0xE0, 0x00, 0x00,
+        0x90, 0xC0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const std::vector<uint8_t> psm_h264_only = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x04,
+        0x1B, 0xE0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    auto send_ps_pack = [](int cam_fd, uint16_t dst_port, uint32_t ssrc, uint16_t& seq,
+                           const std::vector<uint8_t>& ps, uint32_t rtp_ts) {
+        constexpr size_t kMaxChunk = 1200;
+        for (size_t off = 0; off < ps.size(); off += kMaxChunk) {
+            const size_t n = std::min(kMaxChunk, ps.size() - off);
+            std::vector<uint8_t> chunk(ps.begin() + static_cast<std::ptrdiff_t>(off),
+                                       ps.begin() + static_cast<std::ptrdiff_t>(off + n));
+            const bool is_last = (off + n == ps.size());
+            auto rtp = BuildRtpPacket(seq++, rtp_ts, ssrc, chunk, is_last);
+            SendUdp(cam_fd, dst_port, rtp.data(), rtp.size());
+        }
+    };
+
+    // Part A: Dual-track TCP Interleaved + Dual-track UDP + Concurrent Video-only client + Periodic SR + 461 collision
+    {
+        gb28181::EventLoop loop;
+        gb28181::PortPool pool(15500, 15520);
+        const size_t initial_free = pool.FreeCount();
+        gb28181::SipServerConfig sip_cfg;
+        sip_cfg.bind_ip = "127.0.0.1";
+        sip_cfg.bind_port = 0;
+        sip_cfg.public_ip = "127.0.0.1";
+        gb28181::SipServer sip(loop, sip_cfg);
+        EXPECT_TRUE(sip.Start());
+
+        gb28181::StreamManagerConfig sm_cfg;
+        sm_cfg.invite_timeout_ms = 2000;
+        sm_cfg.idle_timeout_ms = 100;
+        gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+        gb28181::RtspServerConfig rcfg;
+        rcfg.bind_ip = "127.0.0.1";
+        rcfg.bind_port = 0;
+        rcfg.public_ip = "127.0.0.1";
+        rcfg.rtcp_sr_interval_ms = 60; // Fast periodic SR for deterministic test
+        gb28181::RtspServer rtsp(loop, sm, rcfg);
+        EXPECT_TRUE(rtsp.Start());
+
+        const std::string base_uri =
+            "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+        const std::vector<uint8_t> kVps = {0x40, 0x01, 0x0C, 0x80};
+        const std::vector<uint8_t> kSps = {0x42, 0x01, 0x60, 0x80};
+        const std::vector<uint8_t> kPps = {0x44, 0x01, 0xC1, 0x40};
+        const std::vector<uint8_t> kIdr = {0x26, 0x01, 0x80, 0xAA, 0xBB};
+        const std::vector<uint8_t> kTrail = {0x02, 0x01, 0x80, 0x11, 0x22};
+
+        uint16_t uv_rtp_port = 0, uv_rtcp_port = 0, ua_rtp_port = 0, ua_rtcp_port = 0;
+        int uv_rtp_fd = CreateUdpSocket(uv_rtp_port);
+        int uv_rtcp_fd = CreateUdpSocket(uv_rtcp_port);
+        int ua_rtp_fd = CreateUdpSocket(ua_rtp_port);
+        int ua_rtcp_fd = CreateUdpSocket(ua_rtcp_port);
+        if (uv_rtcp_port < uv_rtp_port) {
+            std::swap(uv_rtp_fd, uv_rtcp_fd);
+            std::swap(uv_rtp_port, uv_rtcp_port);
+        }
+        if (ua_rtcp_port < ua_rtp_port) {
+            std::swap(ua_rtp_fd, ua_rtcp_fd);
+            std::swap(ua_rtp_port, ua_rtcp_port);
+        }
+        int tcp_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        int udp_ctrl_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        int vonly_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        EXPECT_TRUE(uv_rtp_fd >= 0 && uv_rtcp_fd >= 0 && ua_rtp_fd >= 0 && ua_rtcp_fd >= 0);
+        EXPECT_TRUE(tcp_fd >= 0 && udp_ctrl_fd >= 0 && vonly_fd >= 0);
+
+        SendAllTcp(tcp_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        SendAllTcp(udp_ctrl_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        SendAllTcp(vonly_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+        int invite_count = 0, bye_count = 0;
+        bool sent_200 = false, got_ack = false, pushed_init = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+
+        std::string tcp_raw, udp_raw, vonly_raw;
+        bool tcp_eof = false, udp_eof = false, vonly_eof = false;
+        ParsedRtspStream tcp_parsed, udp_parsed, vonly_parsed;
+        std::vector<std::vector<uint8_t>> uv_rtp_pkts, uv_rtcp_pkts, ua_rtp_pkts, ua_rtcp_pkts;
+        std::string tcp_sid, udp_sid, vonly_sid;
+        int stage = 0;
+        uint64_t play_ms = 0;
+        int live_ticks = 0;
+
+        auto drain_udp = [](int fd, std::vector<std::vector<uint8_t>>& out) {
+            uint8_t buf[2048];
+            for (;;) {
+                ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0, nullptr, nullptr);
+                if (n <= 0) break;
+                out.emplace_back(buf, buf + n);
+            }
+        };
+
+        auto tid = loop.RunEvery(10, [&]() {
+            std::string pkt;
+            while (RecvUdpStr(cam_fd, pkt)) {
+                gb28181::SipMessage msg;
+                if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+                if (msg.method == "INVITE") {
+                    ++invite_count;
+                    gb28181::GbSdpInfo sdp;
+                    if (!sent_200 && gb28181::ParseGbSdp(msg.body, sdp)) {
+                        gw_rtp_port = sdp.port;
+                        gw_ssrc = sdp.ssrc;
+                        const std::string ans = gb28181::BuildGbInviteSdp(
+                            "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                        SendUdpStr(cam_fd, sip.local_port(),
+                                   gb28181::BuildSipResponse(
+                                       msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "dt"));
+                        sent_200 = true;
+                    }
+                } else if (msg.method == "ACK") {
+                    got_ack = true;
+                } else if (msg.method == "BYE") {
+                    ++bye_count;
+                    SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+                }
+            }
+
+            if (got_ack && !pushed_init) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h265_pcma);
+                gb28181_test::AppendBytes(
+                    ps, gb28181_test::BuildPes(0xE0, 90000, 90000, MakeAnnexB({kVps, kSps, kPps, kIdr})));
+                gb28181_test::AppendBytes(
+                    ps, gb28181_test::BuildPes(0xE0, 93600, 93600, MakeAnnexB({kTrail})));
+                send_ps_pack(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 90000);
+                pushed_init = true;
+            }
+
+            drain_udp(uv_rtp_fd, uv_rtp_pkts);
+            drain_udp(uv_rtcp_fd, uv_rtcp_pkts);
+            drain_udp(ua_rtp_fd, ua_rtp_pkts);
+            drain_udp(ua_rtcp_fd, ua_rtcp_pkts);
+            DrainTcp(tcp_fd, tcp_raw, tcp_eof);
+            ConsumeRtspClientStream(tcp_raw, tcp_parsed);
+            DrainTcp(udp_ctrl_fd, udp_raw, udp_eof);
+            ConsumeRtspClientStream(udp_raw, udp_parsed);
+            DrainTcp(vonly_fd, vonly_raw, vonly_eof);
+            ConsumeRtspClientStream(vonly_raw, vonly_parsed);
+
+            if (stage == 0 && tcp_parsed.responses.size() >= 1 &&
+                udp_parsed.responses.size() >= 1 && vonly_parsed.responses.size() >= 1) {
+                SendAllTcp(tcp_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\n"
+                           "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                SendAllTcp(udp_ctrl_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\n"
+                           "Transport: RTP/AVP/UDP;unicast;client_port=" +
+                               std::to_string(uv_rtp_port) + "-" + std::to_string(uv_rtcp_port) + "\r\n\r\n");
+                SendAllTcp(vonly_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\n"
+                           "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                stage = 1;
+            } else if (stage == 1 && tcp_parsed.responses.size() >= 2 &&
+                       udp_parsed.responses.size() >= 2 && vonly_parsed.responses.size() >= 2) {
+                tcp_sid = ExtractSessionId(tcp_parsed.responses[1]);
+                udp_sid = ExtractSessionId(udp_parsed.responses[1]);
+                vonly_sid = ExtractSessionId(vonly_parsed.responses[1]);
+                // First test TCP interleaved channel collision (0-1 overlaps trackID=0) -> expect 461
+                SendAllTcp(tcp_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 3\r\n"
+                           "Session: " + tcp_sid + "\r\n"
+                           "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                SendAllTcp(udp_ctrl_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 3\r\n"
+                           "Session: " + udp_sid + "\r\n"
+                           "Transport: RTP/AVP/UDP;unicast;client_port=" +
+                               std::to_string(ua_rtp_port) + "-" + std::to_string(ua_rtcp_port) + "\r\n\r\n");
+                // Video-only client goes straight to PLAY without setting up trackID=1
+                SendAllTcp(vonly_fd,
+                           "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 3\r\nSession: " + vonly_sid + "\r\n\r\n");
+                stage = 2;
+            } else if (stage == 2 && tcp_parsed.responses.size() >= 3 &&
+                       udp_parsed.responses.size() >= 3 && vonly_parsed.responses.size() >= 3) {
+                // Now setup trackID=1 on non-overlapping interleaved=2-3
+                SendAllTcp(tcp_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 4\r\n"
+                           "Session: " + tcp_sid + "\r\n"
+                           "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n");
+                stage = 3;
+            } else if (stage == 3 && tcp_parsed.responses.size() >= 4) {
+                SendAllTcp(tcp_fd,
+                           "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 5\r\nSession: " + tcp_sid + "\r\n\r\n");
+                SendAllTcp(udp_ctrl_fd,
+                           "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + udp_sid + "\r\n\r\n");
+                stage = 4;
+                play_ms = gb28181::EventLoop::NowMs();
+            } else if (stage == 4 && tcp_parsed.responses.size() >= 5 && udp_parsed.responses.size() >= 4) {
+                if (live_ticks < 4) {
+                    const int64_t vpts = 97200 + static_cast<int64_t>(live_ticks) * 3600;
+                    std::vector<uint8_t> ps;
+                    if (live_ticks == 0) {
+                        // Send a live IRAP so UDP client exits waiting_for_idr_
+                        gb28181_test::AppendBytes(
+                            ps, gb28181_test::BuildPes(0xE0, vpts, vpts, MakeAnnexB({kIdr})));
+                        gb28181_test::AppendBytes(
+                            ps, gb28181_test::BuildPes(0xE0, vpts + 3600, vpts + 3600, MakeAnnexB({kTrail})));
+                    } else {
+                        gb28181_test::AppendBytes(
+                            ps, gb28181_test::BuildPes(0xE0, vpts + 3600, vpts + 3600, MakeAnnexB({kTrail})));
+                    }
+                    // 2 x 160B PCMA frames per tick
+                    const int64_t apts = 97200 + static_cast<int64_t>(live_ticks) * 3600;
+                    gb28181_test::AppendBytes(
+                        ps, gb28181_test::BuildPes(0xC0, apts, std::nullopt, std::vector<uint8_t>(320, 0xD5)));
+                    send_ps_pack(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, static_cast<uint32_t>(vpts));
+                    ++live_ticks;
+                }
+                if (gb28181::EventLoop::NowMs() - play_ms >= 180) {
+                    SendAllTcp(tcp_fd,
+                               "TEARDOWN " + base_uri + "/ RTSP/1.0\r\nCSeq: 6\r\nSession: " + tcp_sid + "\r\n\r\n");
+                    SendAllTcp(udp_ctrl_fd,
+                               "TEARDOWN " + base_uri + "/ RTSP/1.0\r\nCSeq: 5\r\nSession: " + udp_sid + "\r\n\r\n");
+                    SendAllTcp(vonly_fd,
+                               "TEARDOWN " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + vonly_sid + "\r\n\r\n");
+                    stage = 5;
+                }
+            } else if (stage == 5 && bye_count >= 1 && sm.ActiveStreamCount() == 0 &&
+                       rtsp.active_connection_count() == 0) {
+                loop.Quit();
+            }
+        });
+        auto guard = loop.RunAfter(2500, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+
+        EXPECT_EQ(invite_count, 1);
+        EXPECT_EQ(bye_count, 1);
+        EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+        EXPECT_EQ(pool.FreeCount(), initial_free);
+        EXPECT_EQ(rtsp.active_connection_count(), 0u);
+
+        // Verify TCP dual-track responses (including 461 on channel overlap & dual-track RTP-Info)
+        EXPECT_EQ(tcp_parsed.responses.size(), 6u);
+        if (tcp_parsed.responses.size() >= 6u) {
+            EXPECT_TRUE(tcp_parsed.responses[0].find("a=rtpmap:96 H265/90000\r\n") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[0].find("m=audio 0 RTP/AVP 8\r\n") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[0].find("a=control:trackID=1\r\n") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[1].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(tcp_parsed.responses[2].find("RTSP/1.0 461 ") == 0); // Channel collision
+            EXPECT_TRUE(tcp_parsed.responses[3].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(tcp_parsed.responses[3].find("interleaved=2-3") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[4].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(tcp_parsed.responses[4].find("trackID=0;seq=") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[4].find("trackID=1;seq=") != std::string::npos);
+            EXPECT_TRUE(tcp_parsed.responses[5].find("RTSP/1.0 200 OK\r\n") == 0);
+        }
+
+        // Verify TCP interleaved channels: $0 video PT=96, $1 video SR (>=2), $2 audio PT=8 160B, $3 audio SR (>=2)
+        size_t tcp_v_rtp = 0, tcp_v_sr = 0, tcp_a_rtp = 0, tcp_a_sr = 0;
+        uint32_t prev_a_ts = 0;
+        bool has_prev_a_ts = false;
+        bool saw_a_step_160 = false;
+        for (const auto& item : tcp_parsed.interleaved) {
+            if (item.first == 0) {
+                gb28181::RtpPacketView v;
+                if (gb28181::ParseRtpPacket(item.second.data(), item.second.size(), v) &&
+                    v.payload_type == 96u) {
+                    ++tcp_v_rtp;
+                }
+            } else if (item.first == 1) {
+                if (item.second.size() == 28u && item.second[0] == 0x80u && item.second[1] == 0xC8u) {
+                    ++tcp_v_sr;
+                }
+            } else if (item.first == 2) {
+                gb28181::RtpPacketView a;
+                if (gb28181::ParseRtpPacket(item.second.data(), item.second.size(), a) &&
+                    a.payload_type == 8u && a.payload_len == 160u) {
+                    ++tcp_a_rtp;
+                    if (has_prev_a_ts && a.timestamp - prev_a_ts == 160u) {
+                        saw_a_step_160 = true;
+                    }
+                    prev_a_ts = a.timestamp;
+                    has_prev_a_ts = true;
+                }
+            } else if (item.first == 3) {
+                if (item.second.size() == 28u && item.second[0] == 0x80u && item.second[1] == 0xC8u) {
+                    ++tcp_a_sr;
+                }
+            }
+        }
+        EXPECT_TRUE(tcp_v_rtp >= 4u);
+        EXPECT_TRUE(tcp_v_sr >= 2u);
+        EXPECT_TRUE(tcp_a_rtp >= 4u);
+        EXPECT_TRUE(saw_a_step_160);
+        EXPECT_TRUE(tcp_a_sr >= 2u);
+
+        // Verify UDP dual-track responses & packets on all 4 distinct sockets
+        EXPECT_EQ(udp_parsed.responses.size(), 5u);
+        if (udp_parsed.responses.size() >= 5u) {
+            EXPECT_TRUE(udp_parsed.responses[1].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(udp_parsed.responses[2].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(udp_parsed.responses[3].find("RTSP/1.0 200 OK\r\n") == 0);
+            EXPECT_TRUE(udp_parsed.responses[3].find("trackID=0;seq=") != std::string::npos);
+            EXPECT_TRUE(udp_parsed.responses[3].find("trackID=1;seq=") != std::string::npos);
+            EXPECT_TRUE(udp_parsed.responses[4].find("RTSP/1.0 200 OK\r\n") == 0);
+        }
+        EXPECT_TRUE(uv_rtp_pkts.size() >= 1u);
+        EXPECT_TRUE(uv_rtcp_pkts.size() >= 2u);
+        EXPECT_TRUE(ua_rtp_pkts.size() >= 4u);
+        EXPECT_TRUE(ua_rtcp_pkts.size() >= 2u);
+        if (!uv_rtcp_pkts.empty()) {
+            EXPECT_EQ(uv_rtcp_pkts[0].size(), 28u);
+            EXPECT_EQ(uv_rtcp_pkts[0][0], 0x80u);
+            EXPECT_EQ(uv_rtcp_pkts[0][1], 0xC8u);
+        }
+        if (!ua_rtp_pkts.empty()) {
+            gb28181::RtpPacketView ua;
+            EXPECT_TRUE(gb28181::ParseRtpPacket(ua_rtp_pkts[0].data(), ua_rtp_pkts[0].size(), ua));
+            EXPECT_EQ(ua.payload_type, 8u);
+            EXPECT_EQ(ua.payload_len, 160u);
+        }
+        if (!ua_rtcp_pkts.empty()) {
+            EXPECT_EQ(ua_rtcp_pkts[0].size(), 28u);
+            EXPECT_EQ(ua_rtcp_pkts[0][0], 0x80u);
+            EXPECT_EQ(ua_rtcp_pkts[0][1], 0xC8u);
+        }
+
+        // Verify concurrent video-only client received single-track RTP-Info and ZERO audio frames ($2/$3)
+        EXPECT_EQ(vonly_parsed.responses.size(), 4u);
+        if (vonly_parsed.responses.size() >= 3u) {
+            EXPECT_TRUE(vonly_parsed.responses[2].find("trackID=0;seq=") != std::string::npos);
+            EXPECT_TRUE(vonly_parsed.responses[2].find("trackID=1") == std::string::npos);
+        }
+        size_t vonly_v = 0, vonly_other = 0;
+        for (const auto& item : vonly_parsed.interleaved) {
+            if (item.first == 0) ++vonly_v;
+            else if (item.first >= 2) ++vonly_other;
+        }
+        EXPECT_TRUE(vonly_v >= 4u);
+        EXPECT_EQ(vonly_other, 0u);
+
+        ::close(uv_rtp_fd);
+        ::close(uv_rtcp_fd);
+        ::close(ua_rtp_fd);
+        ::close(ua_rtcp_fd);
+        ::close(tcp_fd);
+        ::close(udp_ctrl_fd);
+        ::close(vonly_fd);
+        ::close(cam_fd);
+        rtsp.Stop();
+        sip.Stop();
+    }
+
+    // Part B: Pure-video stream (no audio in PSM) -> SETUP trackID=1 returns 404 Not Found
+    {
+        gb28181::EventLoop loop;
+        gb28181::PortPool pool(15530, 15540);
+        gb28181::SipServerConfig sip_cfg;
+        sip_cfg.bind_ip = "127.0.0.1";
+        sip_cfg.bind_port = 0;
+        sip_cfg.public_ip = "127.0.0.1";
+        gb28181::SipServer sip(loop, sip_cfg);
+        EXPECT_TRUE(sip.Start());
+
+        gb28181::StreamManagerConfig sm_cfg;
+        sm_cfg.invite_timeout_ms = 1500;
+        sm_cfg.idle_timeout_ms = 80;
+        gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+        gb28181::RtspServerConfig rcfg;
+        rcfg.bind_ip = "127.0.0.1";
+        rcfg.bind_port = 0;
+        rcfg.public_ip = "127.0.0.1";
+        gb28181::RtspServer rtsp(loop, sm, rcfg);
+        EXPECT_TRUE(rtsp.Start());
+
+        const std::string base_uri =
+            "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+        int fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        SendAllTcp(fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+        bool sent_200 = false, got_ack = false, pushed = false, sent_setup1 = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+        std::string raw;
+        bool eof = false;
+        ParsedRtspStream parsed;
+
+        auto tid = loop.RunEvery(10, [&]() {
+            std::string pkt;
+            while (RecvUdpStr(cam_fd, pkt)) {
+                gb28181::SipMessage msg;
+                if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+                if (msg.method == "INVITE" && !sent_200) {
+                    gb28181::GbSdpInfo sdp;
+                    if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                        gw_rtp_port = sdp.port;
+                        gw_ssrc = sdp.ssrc;
+                        const std::string ans = gb28181::BuildGbInviteSdp(
+                            "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                        SendUdpStr(cam_fd, sip.local_port(),
+                                   gb28181::BuildSipResponse(
+                                       msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "vo"));
+                        sent_200 = true;
+                    }
+                } else if (msg.method == "ACK") {
+                    got_ack = true;
+                }
+            }
+            if (got_ack && !pushed) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h264_only);
+                gb28181_test::AppendBytes(
+                    ps, gb28181_test::BuildPes(
+                            0xE0, 9000, 9000,
+                            MakeAnnexB({{0x67, 0x42, 0xC0, 0x1F}, {0x68, 0xCB, 0x80}, {0x65, 0x88, 0x01}})));
+                gb28181_test::AppendBytes(
+                    ps, gb28181_test::BuildPes(0xE0, 12600, 12600, MakeAnnexB({{0x41, 0x9A, 0x01}})));
+                send_ps_pack(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 9000);
+                pushed = true;
+            }
+            DrainTcp(fd, raw, eof);
+            ConsumeRtspClientStream(raw, parsed);
+            if (!sent_setup1 && parsed.responses.size() >= 1) {
+                SendAllTcp(fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 2\r\n"
+                           "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n");
+                sent_setup1 = true;
+            }
+            if (parsed.responses.size() >= 2) {
+                loop.Quit();
+            }
+        });
+        auto guard = loop.RunAfter(1500, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+
+        EXPECT_EQ(parsed.responses.size(), 2u);
+        if (parsed.responses.size() >= 2u) {
+            EXPECT_TRUE(parsed.responses[0].find("m=audio") == std::string::npos);
+            EXPECT_TRUE(parsed.responses[1].find("RTSP/1.0 404 ") == 0);
+        }
+        ::close(fd);
+        ::close(cam_fd);
+        rtsp.Stop();
+        sip.Stop();
+    }
+
+    // Part C: Blocker #3 (mid-stream GOP replay SR anchored to gop.back(), not stale gop[0], and periodic
+    //         video+audio SR share identical NTP timestamp) + Dual-track slow-client disconnect & UDP timeout cleanup.
+    {
+        gb28181::EventLoop loop;
+        gb28181::PortPool pool(15550, 15570);
+        const size_t initial_free = pool.FreeCount();
+        gb28181::SipServerConfig sip_cfg;
+        sip_cfg.bind_ip = "127.0.0.1";
+        sip_cfg.bind_port = 0;
+        sip_cfg.public_ip = "127.0.0.1";
+        gb28181::SipServer sip(loop, sip_cfg);
+        EXPECT_TRUE(sip.Start());
+
+        gb28181::StreamManagerConfig sm_cfg;
+        sm_cfg.invite_timeout_ms = 2000;
+        sm_cfg.idle_timeout_ms = 80;
+        gb28181::StreamManager sm(loop, sip, pool, sm_cfg);
+
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        RegisterDevice(loop, sip, cam_fd, cam_port, kDev1);
+
+        gb28181::RtspServerConfig rcfg;
+        rcfg.bind_ip = "127.0.0.1";
+        rcfg.bind_port = 0;
+        rcfg.public_ip = "127.0.0.1";
+        rcfg.slow_client_max_bytes = 32u * 1024u;
+        rcfg.max_write_bytes_per_tick = 65536u;
+        rcfg.udp_session_timeout_ms = 140;
+        rcfg.rtcp_sr_interval_ms = 50;
+        gb28181::RtspServer rtsp(loop, sm, rcfg);
+        EXPECT_TRUE(rtsp.Start());
+
+        const std::string base_uri =
+            "rtsp://127.0.0.1:" + std::to_string(rtsp.local_port()) + "/live/" + kDev1;
+        const std::vector<uint8_t> kVps = {0x40, 0x01, 0x0C, 0x80};
+        const std::vector<uint8_t> kSps = {0x42, 0x01, 0x60, 0x80};
+        const std::vector<uint8_t> kPps = {0x44, 0x01, 0xC1, 0x40};
+        const std::vector<uint8_t> kIdr = {0x26, 0x01, 0x80, 0xAA, 0xBB};
+        const std::vector<uint8_t> kTrail = {0x02, 0x01, 0x80, 0x11, 0x22};
+
+        // 1. Seed a 2s-spanning GOP (pts 90000 .. 270000) via an initial UDP dual-track client that will time out.
+        uint16_t uv_rtp_port = 0, uv_rtcp_port = 0, ua_rtp_port = 0, ua_rtcp_port = 0;
+        int uv_rtp_fd = CreateUdpSocket(uv_rtp_port);
+        int uv_rtcp_fd = CreateUdpSocket(uv_rtcp_port);
+        int ua_rtp_fd = CreateUdpSocket(ua_rtp_port);
+        int ua_rtcp_fd = CreateUdpSocket(ua_rtcp_port);
+        if (uv_rtcp_port < uv_rtp_port) { std::swap(uv_rtp_fd, uv_rtcp_fd); std::swap(uv_rtp_port, uv_rtcp_port); }
+        if (ua_rtcp_port < ua_rtp_port) { std::swap(ua_rtp_fd, ua_rtcp_fd); std::swap(ua_rtp_port, ua_rtcp_port); }
+        int udp_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+        SendAllTcp(udp_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+
+        int mid_fd = -1, slow_fd = -1;
+        std::string udp_raw, mid_raw, slow_raw;
+        bool udp_eof = false, mid_eof = false, slow_eof = false;
+        ParsedRtspStream udp_p, mid_p, slow_p;
+        std::string udp_sid, mid_sid, slow_sid;
+        bool sent_200 = false, got_ack = false, seeded = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+        int stage = 0;
+        int burst = 0;
+        int64_t live_pts = 273600;
+        bool got_bye = false;
+
+        auto tid = loop.RunEvery(5, [&]() {
+            std::string pkt;
+            while (RecvUdpStr(cam_fd, pkt)) {
+                gb28181::SipMessage msg;
+                if (!gb28181::ParseSipMessage(pkt, msg) || !msg.is_request) continue;
+                if (msg.method == "INVITE" && !sent_200) {
+                    gb28181::GbSdpInfo sdp;
+                    if (gb28181::ParseGbSdp(msg.body, sdp)) {
+                        gw_rtp_port = sdp.port;
+                        gw_ssrc = sdp.ssrc;
+                        const std::string ans = gb28181::BuildGbInviteSdp(
+                            "34020000002000000001", kDev1, "127.0.0.1", cam_port, gw_ssrc);
+                        SendUdpStr(cam_fd, sip.local_port(),
+                                   gb28181::BuildSipResponse(
+                                       msg, 200, "OK", {{"Content-Type", "APPLICATION/SDP"}}, ans, "pc"));
+                        sent_200 = true;
+                    }
+                } else if (msg.method == "ACK") {
+                    got_ack = true;
+                } else if (msg.method == "BYE") {
+                    got_bye = true;
+                    SendUdpStr(cam_fd, sip.local_port(), gb28181::BuildSipResponse(msg, 200, "OK"));
+                }
+            }
+
+            if (got_ack && !seeded) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h265_pcma);
+                // GOP starts at 90000 and ends at 270000 (2s span); 273600 flushes 270000 into GOP cache.
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 90000, 90000, MakeAnnexB({kVps, kSps, kPps, kIdr})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 270000, 270000, MakeAnnexB({kTrail})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 273600, 273600, MakeAnnexB({kTrail})));
+                send_ps_pack(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 90000);
+                seeded = true;
+            }
+
+            DrainTcp(udp_fd, udp_raw, udp_eof);
+            ConsumeRtspClientStream(udp_raw, udp_p);
+            if (mid_fd >= 0) {
+                DrainTcp(mid_fd, mid_raw, mid_eof);
+                ConsumeRtspClientStream(mid_raw, mid_p);
+            }
+            if (slow_fd >= 0 && stage < 4) {
+                DrainTcp(slow_fd, slow_raw, slow_eof);
+                ConsumeRtspClientStream(slow_raw, slow_p);
+            }
+
+            if (stage == 0 && udp_p.responses.size() >= 1) {
+                SendAllTcp(udp_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/UDP;unicast;client_port=" +
+                               std::to_string(uv_rtp_port) + "-" + std::to_string(uv_rtcp_port) + "\r\n\r\n");
+                mid_fd = CreateNonBlockingTcpClient(rtsp.local_port());
+                slow_fd = CreateNonBlockingTcpClient(rtsp.local_port(), 4096);
+                SendAllTcp(mid_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+                SendAllTcp(slow_fd, "DESCRIBE " + base_uri + " RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+                stage = 1;
+            } else if (stage == 1 && udp_p.responses.size() >= 2 &&
+                       mid_p.responses.size() >= 1 && slow_p.responses.size() >= 1) {
+                udp_sid = ExtractSessionId(udp_p.responses[1]);
+                SendAllTcp(udp_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: " + udp_sid +
+                               "\r\nTransport: RTP/AVP/UDP;unicast;client_port=" +
+                               std::to_string(ua_rtp_port) + "-" + std::to_string(ua_rtcp_port) + "\r\n\r\n");
+                SendAllTcp(mid_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                SendAllTcp(slow_fd,
+                           "SETUP " + base_uri + "/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                stage = 2;
+            } else if (stage == 2 && udp_p.responses.size() >= 3 &&
+                       mid_p.responses.size() >= 2 && slow_p.responses.size() >= 2) {
+                mid_sid = ExtractSessionId(mid_p.responses[1]);
+                slow_sid = ExtractSessionId(slow_p.responses[1]);
+                SendAllTcp(mid_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: " + mid_sid +
+                               "\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n");
+                SendAllTcp(slow_fd,
+                           "SETUP " + base_uri + "/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: " + slow_sid +
+                               "\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n");
+                SendAllTcp(udp_fd, "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + udp_sid + "\r\n\r\n");
+                stage = 3;
+            } else if (stage == 3 && mid_p.responses.size() >= 3 && slow_p.responses.size() >= 3 &&
+                       udp_p.responses.size() >= 4) {
+                SendAllTcp(mid_fd, "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + mid_sid + "\r\n\r\n");
+                SendAllTcp(slow_fd, "PLAY " + base_uri + "/ RTSP/1.0\r\nCSeq: 4\r\nSession: " + slow_sid + "\r\n\r\n");
+                stage = 4;
+            } else if (stage == 4 && mid_p.responses.size() >= 4) {
+                // Burst dual-track large video + audio until slow_fd hits 32KB cap and disconnects
+                if (rtsp.slow_client_disconnects() < 1 && burst < 120) {
+                    std::vector<uint8_t> big_p(16000u, 0x5Au);
+                    big_p[0] = 0x02; big_p[1] = 0x01; big_p[2] = 0x80;
+                    std::vector<uint8_t> ps;
+                    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, live_pts, live_pts, MakeAnnexB({big_p})));
+                    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, live_pts, std::nullopt, std::vector<uint8_t>(320, 0xD5)));
+                    send_ps_pack(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, static_cast<uint32_t>(live_pts));
+                    live_pts += 3600;
+                    ++burst;
+                } else if (rtsp.slow_client_disconnects() >= 1 && rtsp.udp_timeout_disconnects() >= 1) {
+                    // Both slow TCP client and idle dual-track UDP client disconnected cleanly; now TEARDOWN mid_fd
+                    SendAllTcp(mid_fd, "TEARDOWN " + base_uri + "/ RTSP/1.0\r\nCSeq: 5\r\nSession: " + mid_sid + "\r\n\r\n");
+                    stage = 5;
+                }
+            } else if (stage == 5 && got_bye && sm.ActiveStreamCount() == 0 &&
+                       rtsp.active_connection_count() == 0) {
+                loop.Quit();
+            }
+        });
+        auto guard = loop.RunAfter(3000, [&]() { loop.Quit(); });
+        loop.Run();
+        loop.CancelTimer(tid);
+        loop.CancelTimer(guard);
+
+        EXPECT_TRUE(rtsp.slow_client_disconnects() >= 1u);
+        EXPECT_TRUE(rtsp.udp_timeout_disconnects() >= 1u);
+        EXPECT_TRUE(!mid_eof || mid_p.responses.size() >= 5u);
+        EXPECT_TRUE(got_bye);
+        EXPECT_EQ(sm.ActiveStreamCount(), 0u);
+        EXPECT_EQ(pool.FreeCount(), initial_free);
+        EXPECT_EQ(rtsp.active_connection_count(), 0u);
+
+        // Verify mid_fd's initial $1 video RTCP SR was anchored to gop.back() (270000), NOT stale gop[0] (90000)!
+        std::vector<std::vector<uint8_t>> mid_v_srs, mid_a_srs;
+        for (const auto& item : mid_p.interleaved) {
+            if (item.first == 1 && item.second.size() == 28u && item.second[1] == 0xC8u) {
+                mid_v_srs.push_back(item.second);
+            } else if (item.first == 3 && item.second.size() == 28u && item.second[1] == 0xC8u) {
+                mid_a_srs.push_back(item.second);
+            }
+        }
+        EXPECT_TRUE(mid_v_srs.size() >= 2u);
+        EXPECT_TRUE(mid_a_srs.size() >= 2u);
+        if (!mid_v_srs.empty()) {
+            const uint32_t first_sr_rtp_ts = gb28181::ReadBe32(mid_v_srs[0].data() + 16);
+            EXPECT_TRUE(first_sr_rtp_ts >= 270000u);
+        }
+        // Check that at least one periodic video SR & audio SR share identical 8-byte NTP timestamp.
+        bool matched_ntp = false;
+        for (const auto& vsr : mid_v_srs) {
+            for (const auto& asr : mid_a_srs) {
+                if (std::equal(vsr.begin() + 8, vsr.begin() + 16, asr.begin() + 8)) {
+                    matched_ntp = true;
+                    break;
+                }
+            }
+        }
+        EXPECT_TRUE(matched_ntp);
+
+        ::close(uv_rtp_fd);
+        ::close(uv_rtcp_fd);
+        ::close(ua_rtp_fd);
+        ::close(ua_rtcp_fd);
+        ::close(udp_fd);
+        if (mid_fd >= 0) ::close(mid_fd);
+        if (slow_fd >= 0) ::close(slow_fd);
+        ::close(cam_fd);
+        rtsp.Stop();
+        sip.Stop();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2656,6 +3374,7 @@ int main() {
     TestBlocker2UdpSkipsPendingGopAndPendingGopCapAndSpsChange();
     TestBlocker1DrainingHalfCloseErrorTeardownAndPendingFlood();
     TestRtspH265TcpFuUdpNextIrapSlowClientAndTeardown();
+    TestRtspDualTrackAudioAndPeriodicRtcpSr();
 
     if (g_failures == 0) {
         std::printf("test_rtsp_server: ALL PASSED\n");

@@ -212,6 +212,68 @@ void TestPerSinkTimestampNormalizerAndMidStreamSeqHeader() {
     EXPECT_EQ(clamp_lo.cts_ms, -0x800000);
 }
 
+// Ticket 14 Cycle 4: FLV header has_audio=true (0x05), G.711A/U Audio Tag (0x72/0x82),
+// TimestampExtended, and shared-base NormalizeAudio.
+void TestG711AudioTagAndFlvHeaderAudioFlag() {
+    const auto hdr_av = gb28181::BuildFlvHeader(/*has_audio=*/true);
+    const std::vector<uint8_t> expected_av = {
+        0x46, 0x4C, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00
+    };
+    EXPECT_BYTES(hdr_av, expected_av);
+
+    std::vector<uint8_t> pcm160(160);
+    for (size_t i = 0; i < pcm160.size(); ++i) {
+        pcm160[i] = static_cast<uint8_t>((i * 5u + 1u) & 0xFFu);
+    }
+
+    // PCMA (SoundFormat=7 -> 0x72) with >0xFFFFFF TimestampExtended (0x01020304)
+    const auto pcma_tag = gb28181::BuildG711AudioTag(
+        gb28181::AudioCodec::G711A, 0x01020304u, pcm160.data(), pcm160.size());
+    EXPECT_EQ(pcma_tag.size(), 11u + 1u + 160u + 4u);
+    if (pcma_tag.size() == 176u) {
+        EXPECT_EQ(pcma_tag[0], 0x08u);  // TagType = Audio
+        EXPECT_EQ(pcma_tag[1], 0x00u);
+        EXPECT_EQ(pcma_tag[2], 0x00u);
+        EXPECT_EQ(pcma_tag[3], 0xA1u);  // DataSize = 161
+        EXPECT_EQ(pcma_tag[4], 0x02u);
+        EXPECT_EQ(pcma_tag[5], 0x03u);
+        EXPECT_EQ(pcma_tag[6], 0x04u);
+        EXPECT_EQ(pcma_tag[7], 0x01u);  // TimestampExtended
+        EXPECT_EQ(pcma_tag[11], 0x72u); // PCMA SoundHeader
+        EXPECT_EQ(pcma_tag[12], pcm160[0]);
+        EXPECT_EQ(pcma_tag[171], pcm160[159]);
+        // PrevTagSize = 11 + 161 = 172 = 0x000000AC
+        EXPECT_EQ(pcma_tag[172], 0x00u);
+        EXPECT_EQ(pcma_tag[173], 0x00u);
+        EXPECT_EQ(pcma_tag[174], 0x00u);
+        EXPECT_EQ(pcma_tag[175], 0xACu);
+    }
+
+    // PCMU (SoundFormat=8 -> 0x82)
+    const auto pcmu_tag = gb28181::BuildG711AudioTag(
+        gb28181::AudioCodec::G711U, 20u, pcm160.data(), pcm160.size());
+    EXPECT_EQ(pcmu_tag.size(), 176u);
+    if (pcmu_tag.size() == 176u) {
+        EXPECT_EQ(pcmu_tag[0], 0x08u);
+        EXPECT_EQ(pcmu_tag[11], 0x82u);
+        EXPECT_EQ(pcmu_tag[6], 20u);
+    }
+
+    // Invalid codec / empty payload rejected
+    EXPECT_TRUE(gb28181::BuildG711AudioTag(gb28181::AudioCodec::None, 0, pcm160.data(), 160).empty());
+    EXPECT_TRUE(gb28181::BuildG711AudioTag(gb28181::AudioCodec::G711A, 0, nullptr, 0).empty());
+
+    // NormalizeAudio shares video base_dts_ms_ without perturbing last_dts_ms()
+    gb28181::FlvTimestampNormalizer norm;
+    EXPECT_EQ(norm.NormalizeAudio(1000), 0u);
+    (void)norm.Normalize(1080, 1000); // anchors base_dts_ms_ = 1000, last_dts_ms_ = 0
+    EXPECT_EQ(norm.NormalizeAudio(990), 0u);
+    EXPECT_EQ(norm.NormalizeAudio(1020), 20u);
+    EXPECT_EQ(norm.NormalizeAudio(1040), 40u);
+    EXPECT_EQ(norm.NormalizeAudio(1030), 40u); // monotonic clamp
+    EXPECT_EQ(norm.last_dts_ms(), 0u);         // video last_dts_ms unaffected
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +283,7 @@ int main() {
     TestD4HttpChunkedFraming();
     TestAvcVideoTagAndCompositionTime();
     TestPerSinkTimestampNormalizerAndMidStreamSeqHeader();
+    TestG711AudioTagAndFlvHeaderAudioFlag();
 
     if (g_failures == 0) {
         std::printf("ALL test_flv_muxer PASSED\n");

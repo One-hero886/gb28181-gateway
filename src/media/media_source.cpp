@@ -82,6 +82,42 @@ void MediaSource::SetAudioCodec(AudioCodec codec) {
     audio_codec_ = codec;
 }
 
+void MediaSource::PushAudioFrame(AudioCodec codec,
+                                 int64_t pts_ms,
+                                 int64_t pts_90k,
+                                 const uint8_t* data,
+                                 size_t len) {
+    if (codec == AudioCodec::None || data == nullptr || len == 0) {
+        return;
+    }
+    audio_codec_ = codec;
+    if (!ready_ || sinks_.empty()) {
+        return;
+    }
+
+    auto frame = std::make_shared<AudioFrame>();
+    frame->codec = codec;
+    frame->sample_rate = 8000;
+    frame->channels = 1;
+    frame->pts_ms = pts_ms;
+    frame->pts_90k = pts_90k;
+    frame->payload.assign(data, data + len);
+
+    DestroyGuard guard(destroyed_flag_);
+    const auto snapshot = sinks_;
+    const uint64_t initial_ver = sinks_version_;
+    for (const auto& entry : snapshot) {
+        if (entry.waiting_for_idr) {
+            continue;
+        }
+        if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) {
+            continue;
+        }
+        entry.sink->OnAudioFrame(frame);
+        if (guard.destroyed) return;
+    }
+}
+
 VideoConfig MediaSource::video_config() const {
     return VideoConfig{video_codec_, audio_codec_, vps_, sps_, pps_};
 }

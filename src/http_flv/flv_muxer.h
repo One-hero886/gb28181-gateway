@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media/media_frame.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -17,6 +19,7 @@ struct FlvTimestamps {
 class FlvTimestampNormalizer {
 public:
     FlvTimestamps Normalize(int64_t pts_ms, int64_t dts_ms);
+    uint32_t NormalizeAudio(int64_t pts_ms);
     uint32_t last_dts_ms() const { return last_dts_ms_; }
     bool has_base() const { return has_base_; }
 
@@ -24,10 +27,18 @@ private:
     bool has_base_{false};
     int64_t base_dts_ms_{0};
     uint32_t last_dts_ms_{0};
+    uint32_t last_audio_dts_ms_{0};
 };
 
-// Returns the 13-byte video-only FLV header + PreviousTagSize0 (SPEC-v1 D1).
-std::vector<uint8_t> BuildFlvHeader();
+// Returns the 13-byte FLV header + PreviousTagSize0 (0x01 video-only by default, 0x05 with audio).
+std::vector<uint8_t> BuildFlvHeader(bool has_audio = false);
+
+// Builds an FLV Audio Tag for G.711A (SoundFormat=7 -> 0x72) or G.711U (SoundFormat=8 -> 0x82).
+// Layout: 11B Tag Header (TagType=8) + 1B SoundHeader + payload + 4B PrevTagSize.
+std::vector<uint8_t> BuildG711AudioTag(AudioCodec codec,
+                                       uint32_t dts_ms,
+                                       const uint8_t* payload,
+                                       size_t len);
 
 // Builds an FLV Video Tag (11B header + AVCDecoderConfigurationRecord + 4B PrevTagSize).
 // Returns empty vector if sps.size() < 4, pps.empty(), or length exceeds 16-bit limit.

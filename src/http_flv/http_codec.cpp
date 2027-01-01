@@ -97,14 +97,45 @@ void AppendJsonEscaped(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-bool ParseTransportQueryParam(std::string_view target,
-                              std::optional<RtpTransportMode>& out) {
-    out.reset();
+bool ParseLiveFlvQueryParams(std::string_view target,
+                             std::optional<RtpTransportMode>& transport_out,
+                             bool& enable_audio_out) {
+    transport_out.reset();
+    enable_audio_out = false;
     const size_t qpos = target.find('?');
     if (qpos == std::string_view::npos) {
         return true;
     }
-    return ParseTransportQueryString(target.substr(qpos + 1), out);
+    const std::string_view query = target.substr(qpos + 1);
+    if (!ParseTransportQueryString(query, transport_out)) {
+        return false;
+    }
+    std::string_view rem = query;
+    while (!rem.empty()) {
+        const size_t amp = rem.find('&');
+        const std::string_view pair =
+            (amp == std::string_view::npos) ? rem : rem.substr(0, amp);
+        rem = (amp == std::string_view::npos) ? std::string_view{} : rem.substr(amp + 1);
+        if (pair.empty()) {
+            continue;
+        }
+        const size_t eq = pair.find('=');
+        const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+        if (key == "audio") {
+            if (eq == std::string_view::npos) {
+                return false;
+            }
+            const std::string_view val = pair.substr(eq + 1);
+            if (val == "1") {
+                enable_audio_out = true;
+            } else if (val == "0") {
+                enable_audio_out = false;
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -242,10 +273,11 @@ HttpRoute RouteHttpRequest(const HttpRequest& req) {
             return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
         }
         std::optional<RtpTransportMode> transport_override;
-        if (!ParseTransportQueryParam(req.target, transport_override)) {
-            return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt};
+        bool enable_audio = false;
+        if (!ParseLiveFlvQueryParams(req.target, transport_override, enable_audio)) {
+            return HttpRoute{HttpRouteKind::BadRequest, "", std::nullopt, false};
         }
-        return HttpRoute{HttpRouteKind::LiveFlv, std::string(dev_id), transport_override};
+        return HttpRoute{HttpRouteKind::LiveFlv, std::string(dev_id), transport_override, enable_audio};
     }
 
     return HttpRoute{HttpRouteKind::NotFound, "", std::nullopt};

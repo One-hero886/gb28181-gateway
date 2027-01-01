@@ -81,7 +81,9 @@ StreamSession::StreamSession(EventLoop& loop,
       on_close_request_(std::move(on_close_request)),
       transport_mode_(transport_mode),
       expected_peer_ip_(std::move(expected_peer_ip)),
-      ps_demuxer_([this](const PsVideoFrame& frame) { OnPsVideoFrame(frame); }),
+      ps_demuxer_(
+          [this](const PsVideoFrame& frame) { OnPsVideoFrame(frame); },
+          [this](const PsAudioFrame& frame) { OnPsAudioFrame(frame); }),
       media_source_(config_.max_gop_bytes, [this]() { OnMediaReady(); }) {}
 
 StreamSession::~StreamSession() {
@@ -301,6 +303,25 @@ void StreamSession::OnPsVideoFrame(const PsVideoFrame& frame) {
                                   frame.pts_90k,
                                   frame.dts_90k,
                                   frame_codec);
+    if (guard.destroyed) return;
+
+    if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {
+        EnterIdleWait();
+    }
+}
+
+void StreamSession::OnPsAudioFrame(const PsAudioFrame& frame) {
+    if (state_ == StreamState::Closing) {
+        return;
+    }
+    const AudioCodec codec = MapPsAudioCodec(frame.codec);
+    if (codec == AudioCodec::None || frame.payload.empty()) {
+        return;
+    }
+
+    DestroyGuard guard(destroyed_flag_);
+    media_source_.PushAudioFrame(codec, frame.pts_ms, frame.pts_90k,
+                                 frame.payload.data(), frame.payload.size());
     if (guard.destroyed) return;
 
     if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {

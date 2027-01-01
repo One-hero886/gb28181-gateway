@@ -161,8 +161,9 @@ public:
         if (!stream_headers_sent_) {
             state_ = ConnState::Streaming;
             stream_headers_sent_ = true;
+            audio_enabled_in_stream_ = (enable_audio_ && cfg.audio_codec != AudioCodec::None);
             std::vector<uint8_t> initial = StringToBytes(BuildFlvStreamResponseHeaders(chunked_));
-            const auto flv_hdr = BuildFlvHeader();
+            const auto flv_hdr = BuildFlvHeader(audio_enabled_in_stream_);
             const auto framed_hdr = chunked_ ? WrapHttpChunk(flv_hdr) : flv_hdr;
             initial.insert(initial.end(), framed_hdr.begin(), framed_hdr.end());
             if (!EnqueueBytes(std::move(initial), true)) {
@@ -222,6 +223,20 @@ public:
         }
         item.frame = frame;
         (void)EnqueueItem(std::move(item), true);
+    }
+
+    void OnAudioFrame(const AudioFramePtr& frame) override {
+        if (state_ == ConnState::Closing || !stream_headers_sent_ ||
+            !audio_enabled_in_stream_ || !ts_normalizer_.has_base() || !frame) {
+            return;
+        }
+        const uint32_t dts_ms = ts_normalizer_.NormalizeAudio(frame->pts_ms);
+        const auto tag = BuildG711AudioTag(
+            frame->codec, dts_ms, frame->payload.data(), frame->payload.size());
+        if (tag.empty()) {
+            return;
+        }
+        (void)EnqueueBytes(chunked_ ? WrapHttpChunk(tag) : tag, true);
     }
 
     void OnStreamError(int http_status, const char* reason) override {
@@ -438,6 +453,8 @@ private:
                 HttpServer& server = server_;
                 state_ = ConnState::PendingStream;
                 device_id_ = route.device_id;
+                enable_audio_ = route.enable_audio;
+                audio_enabled_in_stream_ = false;
                 subscribed_ = true;
                 (void)server.stream_manager_.Subscribe(device_id_, this, route.transport_override);
                 // Subscribe may synchronously invoke OnStreamError or trigger slow-client CloseSession.
@@ -564,6 +581,8 @@ private:
     std::string recv_buf_;
     std::string device_id_;
     bool chunked_{true};
+    bool enable_audio_{false};
+    bool audio_enabled_in_stream_{false};
     bool subscribed_{false};
     bool stream_headers_sent_{false};
     bool close_after_flush_{false};

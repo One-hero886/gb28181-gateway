@@ -102,6 +102,7 @@ public:
 private:
     void OnRtpPayload(uint16_t seq, uint32_t ts, const uint8_t* payload, size_t len);
     void OnPsVideoFrame(const PsVideoFrame& frame);
+    void OnPsAudioFrame(const PsAudioFrame& frame);
     void OnMediaReady();
     void RequestClose(int error_status, const char* reason, bool send_bye);
     void CancelAllTimers();

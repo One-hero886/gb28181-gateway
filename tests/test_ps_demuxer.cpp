@@ -852,6 +852,223 @@ void TestV3Cycle3H265StreamingDemux() {
     }
 }
 
+// Ticket 14 Cycle 1: G.711A/U audio PES demuxing (480B coalescing, 100+220B split, 33-bit PTS wrap,
+// no-PSM ignore, Reset/re-entrancy safety)
+void TestV3Ticket14Cycle1G711AudioPes() {
+    // 1. PCMA (0x90) coalesced single PES: 480B -> 3 x 160B, PTS 90000 / 91800 / 93600
+    {
+        const std::vector<uint8_t> psm_h264_pcma = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x08,
+            0x1B, 0xE0, 0x00, 0x00,
+            0x90, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        std::vector<uint8_t> raw480(480);
+        for (size_t i = 0; i < raw480.size(); ++i) {
+            raw480[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+        }
+
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([](const PsVideoFrame&) {},
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+
+        std::vector<uint8_t> stream;
+        AppendBytes(stream, SpecC1PackHeader());
+        AppendBytes(stream, psm_h264_pcma);
+        AppendBytes(stream, BuildPes(0xC0, 90000, std::nullopt, raw480));
+        FeedInChunks(demuxer, stream, 19);
+        demuxer.Flush();
+
+        assert(demuxer.stats().audio_pes_packets == 1);
+        assert(demuxer.stats().audio_frames == 3);
+        assert(aframes.size() == 3);
+        for (size_t k = 0; k < 3; ++k) {
+            assert(aframes[k].codec == PsCodecType::G711A);
+            assert(aframes[k].payload.size() == 160);
+            assert(aframes[k].pts_90k == 90000 + static_cast<int64_t>(k) * 1800);
+            assert(aframes[k].pts_ms == 1000 + static_cast<int64_t>(k) * 20);
+            assert(std::equal(aframes[k].payload.begin(), aframes[k].payload.end(),
+                              raw480.begin() + static_cast<std::ptrdiff_t>(k * 160)));
+        }
+    }
+
+    // 2. PCMU (0x91) split across PES: 100B + 220B -> 2 x 160B (plus 50B trailing <160B NOT emitted on Flush)
+    {
+        const std::vector<uint8_t> psm_h265_pcmu = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x08,
+            0x24, 0xE0, 0x00, 0x00,
+            0x91, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        std::vector<uint8_t> raw320(320);
+        for (size_t i = 0; i < raw320.size(); ++i) {
+            raw320[i] = static_cast<uint8_t>((i * 13u + 0x20u) & 0xFFu);
+        }
+        std::vector<uint8_t> part1(raw320.begin(), raw320.begin() + 100);
+        std::vector<uint8_t> part2(raw320.begin() + 100, raw320.end());
+        std::vector<uint8_t> tail50(50, 0x7Fu);
+
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([](const PsVideoFrame&) {},
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+
+        demuxer.Feed(psm_h265_pcmu.data(), psm_h265_pcmu.size());
+        const auto pes1 = BuildPes(0xC0, 180000, std::nullopt, part1);
+        const auto pes2 = BuildPes(0xC0, 181125, std::nullopt, part2);
+        const auto pes3 = BuildPes(0xC0, 183600, std::nullopt, tail50);
+        demuxer.Feed(pes1.data(), pes1.size());
+        assert(aframes.empty());
+        demuxer.Feed(pes2.data(), pes2.size());
+        assert(aframes.size() == 2);
+        demuxer.Feed(pes3.data(), pes3.size());
+        demuxer.Flush();
+        assert(aframes.size() == 2); // Incomplete 50B tail not emitted
+
+        assert(aframes[0].codec == PsCodecType::G711U);
+        assert(aframes[0].pts_90k == 180000);
+        assert(aframes[0].pts_ms == 2000);
+        assert(std::equal(aframes[0].payload.begin(), aframes[0].payload.end(), raw320.begin()));
+
+        assert(aframes[1].codec == PsCodecType::G711U);
+        assert(aframes[1].pts_90k == 181800);
+        assert(aframes[1].pts_ms == 2020);
+        assert(std::equal(aframes[1].payload.begin(), aframes[1].payload.end(), raw320.begin() + 160));
+    }
+
+    // 3. 33-bit PTS wrap-around across 2^33 stays strictly monotonic (+1800)
+    {
+        constexpr int64_t kWrap = int64_t{1} << 33;
+        const std::vector<uint8_t> psm_pcma = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x04,
+            0x90, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([](const PsVideoFrame&) {},
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+
+        demuxer.Feed(psm_pcma.data(), psm_pcma.size());
+        const auto p1 = BuildPes(0xC0, kWrap - 900, std::nullopt, std::vector<uint8_t>(160, 0xAA));
+        const auto p2 = BuildPes(0xC0, 900, std::nullopt, std::vector<uint8_t>(160, 0xBB));
+        const auto p3 = BuildPes(0xC0, 2700, std::nullopt, std::vector<uint8_t>(160, 0xCC));
+        demuxer.Feed(p1.data(), p1.size());
+        demuxer.Feed(p2.data(), p2.size());
+        demuxer.Feed(p3.data(), p3.size());
+        assert(aframes.size() == 3);
+        assert(aframes[0].pts_90k == kWrap - 900);
+        assert(aframes[1].pts_90k == kWrap + 900);
+        assert(aframes[2].pts_90k == kWrap + 2700);
+        assert(aframes[1].pts_90k - aframes[0].pts_90k == 1800);
+        assert(aframes[2].pts_90k - aframes[1].pts_90k == 1800);
+    }
+
+    // 4. Without PSM (or non-G.711 audio in PSM), audio PES is ignored while H.264 video still decodes
+    {
+        std::vector<PsVideoFrame> vframes;
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([&](const PsVideoFrame& vf) { vframes.push_back(vf); },
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+        const auto vpes = BuildPes(0xE0, 9000, std::nullopt,
+                                   {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x01});
+        const auto apes = BuildPes(0xC0, 9000, std::nullopt, std::vector<uint8_t>(320, 0x55));
+        demuxer.Feed(vpes.data(), vpes.size());
+        demuxer.Feed(apes.data(), apes.size());
+        demuxer.Flush();
+        assert(vframes.size() == 1);
+        assert(vframes[0].codec == PsCodecType::H264);
+        assert(aframes.empty());
+        assert(demuxer.stats().audio_frames == 0);
+        assert(demuxer.stats().audio_pes_packets == 1);
+    }
+
+    // 5. Reset() inside on_audio_frame_ stops remaining queued audio frames cleanly (ASan safe)
+    {
+        const std::vector<uint8_t> psm_pcma = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x04,
+            0x90, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        int delivered = 0;
+        PsDemuxer* ptr = nullptr;
+        PsDemuxer demuxer([](const PsVideoFrame&) {},
+                          [&](const PsAudioFrame&) {
+                              delivered++;
+                              ptr->Reset();
+                          });
+        ptr = &demuxer;
+        std::vector<uint8_t> s = psm_pcma;
+        AppendBytes(s, BuildPes(0xC0, 90000, std::nullopt, std::vector<uint8_t>(480, 0xD5)));
+        demuxer.Feed(s.data(), s.size());
+        assert(delivered == 1);
+        assert(demuxer.stats().audio_frames == 0);
+    }
+
+    // 6. Blocker #1 regression: stale <160B half-packet discarded & re-anchored after silence/loss PTS jump
+    {
+        const std::vector<uint8_t> psm_pcma = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x04,
+            0x90, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([](const PsVideoFrame&) {},
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+        demuxer.Feed(psm_pcma.data(), psm_pcma.size());
+
+        // 80B partial frame at pts=90000, then 2s silence gap -> new 160B talkspurt at pts=270000
+        const auto stale_half = BuildPes(0xC0, 90000, std::nullopt, std::vector<uint8_t>(80, 0x11));
+        const auto fresh1 = BuildPes(0xC0, 270000, std::nullopt, std::vector<uint8_t>(160, 0x55));
+        const auto fresh2 = BuildPes(0xC0, 271800, std::nullopt, std::vector<uint8_t>(160, 0x66));
+        demuxer.Feed(stale_half.data(), stale_half.size());
+        assert(aframes.empty());
+        demuxer.Feed(fresh1.data(), fresh1.size());
+        demuxer.Feed(fresh2.data(), fresh2.size());
+        assert(aframes.size() == 2);
+        assert(aframes[0].pts_90k == 270000);
+        assert(aframes[0].payload == std::vector<uint8_t>(160, 0x55));
+        assert(aframes[1].pts_90k == 271800);
+        assert(aframes[1].payload == std::vector<uint8_t>(160, 0x66));
+    }
+
+    // 7. Blocker #2 regression: audio starting after video wraps across 2^33 aligns to video's epoch (0 skew)
+    {
+        constexpr int64_t kWrap = int64_t{1} << 33;
+        const std::vector<uint8_t> psm_av = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x08,
+            0x1B, 0xE0, 0x00, 0x00,
+            0x90, 0xC0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        std::vector<PsVideoFrame> vframes;
+        std::vector<PsAudioFrame> aframes;
+        PsDemuxer demuxer([&](const PsVideoFrame& vf) { vframes.push_back(vf); },
+                          [&](const PsAudioFrame& af) { aframes.push_back(af); });
+        demuxer.Feed(psm_av.data(), psm_av.size());
+
+        // Video wraps across 2^33 BEFORE the very first audio PES arrives at raw pts=1800
+        const auto v0 = BuildPes(0xE0, kWrap - 1800, kWrap - 1800,
+                                 {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x01});
+        const auto v1 = BuildPes(0xE0, 1800, 1800,
+                                 {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x02});
+        const auto a1 = BuildPes(0xC0, 1800, std::nullopt, std::vector<uint8_t>(160, 0xD5));
+        demuxer.Feed(v0.data(), v0.size());
+        demuxer.Feed(v1.data(), v1.size());
+        demuxer.Feed(a1.data(), a1.size());
+        demuxer.Flush();
+
+        assert(vframes.size() == 2);
+        assert(aframes.size() == 1);
+        assert(vframes[1].pts_90k == kWrap + 1800);
+        assert(aframes[0].pts_90k == kWrap + 1800);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +1083,7 @@ int main() {
     TestBufferAndEsOverflow16MbResync();
     TestV3Cycle1PsmCodecMapping();
     TestV3Cycle3H265StreamingDemux();
+    TestV3Ticket14Cycle1G711AudioPes();
     std::printf("test_ps_demuxer: ALL PASSED\n");
     return 0;
 }

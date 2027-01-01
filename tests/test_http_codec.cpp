@@ -78,12 +78,45 @@ void TestRoutingAndSecurityGuards() {
         return gb28181::RouteHttpRequest(req);
     };
 
-    // Valid GET routes.
+    // Valid GET routes (including ?audio=1|0 and combined ?transport=tcp&audio=1).
     {
         const auto r = route_raw("GET", "/live/34020000001320000001.flv");
         EXPECT_EQ(r.kind, gb28181::HttpRouteKind::LiveFlv);
         EXPECT_EQ(r.device_id, "34020000001320000001");
+        EXPECT_TRUE(!r.enable_audio);
     }
+    auto route_target = [](const std::string& target) {
+        gb28181::HttpRequest req;
+        req.method = "GET";
+        req.target = target;
+        const size_t q = target.find('?');
+        req.path = (q == std::string::npos) ? target : target.substr(0, q);
+        req.version = "HTTP/1.1";
+        return gb28181::RouteHttpRequest(req);
+    };
+    {
+        const auto r = route_target("/live/34020000001320000001.flv?audio=1");
+        EXPECT_EQ(r.kind, gb28181::HttpRouteKind::LiveFlv);
+        EXPECT_TRUE(r.enable_audio);
+    }
+    {
+        const auto r = route_target("/live/34020000001320000001.flv?transport=tcp&audio=1");
+        EXPECT_EQ(r.kind, gb28181::HttpRouteKind::LiveFlv);
+        EXPECT_TRUE(r.enable_audio);
+        EXPECT_TRUE(r.transport_override.has_value() &&
+                    *r.transport_override == gb28181::RtpTransportMode::TcpPassive);
+    }
+    {
+        const auto r = route_target("/live/34020000001320000001.flv?audio=0");
+        EXPECT_EQ(r.kind, gb28181::HttpRouteKind::LiveFlv);
+        EXPECT_TRUE(!r.enable_audio);
+    }
+    EXPECT_EQ(route_target("/live/34020000001320000001.flv?audio=yes").kind,
+              gb28181::HttpRouteKind::BadRequest);
+    EXPECT_EQ(route_target("/live/34020000001320000001.flv?audio=").kind,
+              gb28181::HttpRouteKind::BadRequest);
+    EXPECT_EQ(route_target("/live/34020000001320000001.flv?audio").kind,
+              gb28181::HttpRouteKind::BadRequest);
     EXPECT_EQ(route_raw("GET", "/api/streams").kind, gb28181::HttpRouteKind::ApiStreams);
     EXPECT_EQ(route_raw("GET", "/").kind, gb28181::HttpRouteKind::IndexHtml);
     EXPECT_EQ(route_raw("GET", "/index.html").kind, gb28181::HttpRouteKind::IndexHtml);

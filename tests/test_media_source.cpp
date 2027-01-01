@@ -526,6 +526,80 @@ void TestH265VideoConfigPreVpsDropAndMidStreamChange() {
     }
 }
 
+// 6. Ticket 14 Cycle 1: PushAudioFrame drops pre-ready audio, forwards live without inflating video GOP,
+//    and handles re-entrant self-unsubscribe inside OnAudioFrame safely under ASan.
+void TestAudioFrameForwardingNoGopAndReentrantRemoval() {
+    struct AudioTestSink : public gb28181::MediaSink {
+        std::vector<gb28181::AudioFramePtr> audio_frames;
+        std::function<void(const gb28181::AudioFramePtr&)> on_audio_hook;
+
+        void OnSequenceHeader(const std::vector<uint8_t>&, const std::vector<uint8_t>&) override {}
+        void OnVideoFrame(const gb28181::MediaFramePtr&) override {}
+        void OnAudioFrame(const gb28181::AudioFramePtr& frame) override {
+            audio_frames.push_back(frame);
+            if (on_audio_hook) {
+                on_audio_hook(frame);
+            }
+        }
+        void OnStreamReady() override {}
+        void OnStreamError(int, const char*) override {}
+    };
+
+    gb28181::MediaSource src;
+    AudioTestSink sink1, sink2, sink3;
+    src.AddSink(&sink1);
+    src.AddSink(&sink2);
+    src.AddSink(&sink3);
+
+    const std::vector<uint8_t> pcm1(160, 0xA5);
+    const std::vector<uint8_t> pcm2(160, 0x5A);
+
+    // Before ready_: audio must NOT be forwarded.
+    src.PushAudioFrame(gb28181::AudioCodec::G711A, 1000, 90000, pcm1.data(), pcm1.size());
+    EXPECT_TRUE(!src.is_ready());
+    EXPECT_EQ(sink1.audio_frames.size(), static_cast<size_t>(0));
+    EXPECT_EQ(src.gop_frame_count(), static_cast<size_t>(0));
+    EXPECT_EQ(src.gop_cached_bytes(), static_cast<size_t>(0));
+
+    // Push H.264 SPS + PPS + IDR -> stream becomes ready.
+    const auto au_idr = MakeAnnexB({{0x67, 0x42, 0xC0, 0x1F}, {0x68, 0xCB, 0x80}, {0x65, 0x88, 0x01}});
+    src.PushAnnexBFrame(1000, 1000, au_idr.data(), au_idr.size(), 90000, 90000, gb28181::VideoCodec::H264);
+    EXPECT_TRUE(src.is_ready());
+    const size_t gop_cnt_before = src.gop_frame_count();
+    const size_t gop_bytes_before = src.gop_cached_bytes();
+
+    // Re-entrant self-removal + sibling removal inside OnAudioFrame: sink1 removes itself and sink2;
+    // sink3 must still receive the audio frame, and sink2 must be skipped.
+    sink1.on_audio_hook = [&](const gb28181::AudioFramePtr&) {
+        src.RemoveSink(&sink1);
+        src.RemoveSink(&sink2);
+    };
+    src.PushAudioFrame(gb28181::AudioCodec::G711A, 1020, 91800, pcm1.data(), pcm1.size());
+
+    EXPECT_EQ(sink1.audio_frames.size(), static_cast<size_t>(1));
+    EXPECT_EQ(sink2.audio_frames.size(), static_cast<size_t>(0));
+    EXPECT_EQ(sink3.audio_frames.size(), static_cast<size_t>(1));
+    if (!sink3.audio_frames.empty()) {
+        EXPECT_TRUE(sink3.audio_frames[0]->codec == gb28181::AudioCodec::G711A);
+        EXPECT_EQ(sink3.audio_frames[0]->sample_rate, 8000u);
+        EXPECT_EQ(sink3.audio_frames[0]->channels, 1u);
+        EXPECT_EQ(sink3.audio_frames[0]->pts_ms, 1020);
+        EXPECT_EQ(sink3.audio_frames[0]->pts_90k, 91800);
+        EXPECT_TRUE(sink3.audio_frames[0]->payload == pcm1);
+    }
+    // Video GOP cache must remain completely untouched by audio frames.
+    EXPECT_EQ(src.gop_frame_count(), gop_cnt_before);
+    EXPECT_EQ(src.gop_cached_bytes(), gop_bytes_before);
+
+    // Subsequent audio frame reaches only sink3.
+    src.PushAudioFrame(gb28181::AudioCodec::G711U, 1040, 93600, pcm2.data(), pcm2.size());
+    EXPECT_EQ(sink1.audio_frames.size(), static_cast<size_t>(1));
+    EXPECT_EQ(sink2.audio_frames.size(), static_cast<size_t>(0));
+    EXPECT_EQ(sink3.audio_frames.size(), static_cast<size_t>(2));
+    EXPECT_EQ(src.gop_frame_count(), gop_cnt_before);
+    EXPECT_EQ(src.gop_cached_bytes(), gop_bytes_before);
+}
+
 } // namespace
 
 int main() {
@@ -534,6 +608,7 @@ int main() {
     TestBoundedGopCacheByteCap();
     TestReentrantSinkRemovalSafety();
     TestH265VideoConfigPreVpsDropAndMidStreamChange();
+    TestAudioFrameForwardingNoGopAndReentrantRemoval();
 
     if (g_failures == 0) {
         std::cout << "[PASS] test_media_source\n";

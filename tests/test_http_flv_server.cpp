@@ -1556,6 +1556,331 @@ void TestH265Flv415AndWebUi() {
     }
 }
 
+// 7. Ticket 14 Cycle 4: HTTP-FLV default video-only (0x01, 0 audio tags) vs ?audio=1 G.711A/U
+//    (0x05 + 0x72/0x82 TagType=8), concurrent viewer isolation, invalid ?audio=yes -> 400, H.265+?audio=1 -> 415.
+void TestHttpFlvAudioOptInAndIsolation() {
+    auto send_ps_raw = [](int udp_fd, uint16_t dst_port, uint32_t ssrc, uint16_t& seq,
+                          const std::vector<uint8_t>& ps, uint32_t rtp_ts) {
+        constexpr size_t kMaxChunk = 1200;
+        for (size_t off = 0; off < ps.size(); off += kMaxChunk) {
+            const size_t n = std::min(kMaxChunk, ps.size() - off);
+            std::vector<uint8_t> chunk(ps.begin() + static_cast<std::ptrdiff_t>(off),
+                                       ps.begin() + static_cast<std::ptrdiff_t>(off + n));
+            const bool is_last = (off + n == ps.size());
+            auto rtp = BuildRtpPacket(seq++, rtp_ts, ssrc, chunk, is_last);
+            SendUdp(udp_fd, dst_port, rtp.data(), rtp.size());
+        }
+    };
+
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1F};
+    const std::vector<uint8_t> pps = {0x68, 0xCB, 0x80, 0xCC, 0xB2};
+    const std::vector<uint8_t> idr = {0x65, 0x88, 0x84, 0x01, 0x02};
+    const std::vector<uint8_t> p1 = {0x41, 0x9A, 0x01, 0x02};
+    const std::vector<uint8_t> psm_h264_pcma = gb28181_test::SpecC1Psm(); // 0x1B->0xE0, 0x90->0xC0
+    const std::vector<uint8_t> psm_h264_pcmu = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x1B, 0xE0, 0x00, 0x00,
+        0x91, 0xC0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const std::vector<uint8_t> psm_h265_pcma = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x24, 0xE0, 0x00, 0x00,
+        0x90, 0xC0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+
+    // Case 1: H.264 + G.711A concurrent default viewer (0x01, 0 audio tags) + ?audio=1 viewer (0x05, 0x72 tags)
+    //         + invalid ?audio=yes -> 400 Bad Request.
+    {
+        TestGateway gw(1000);
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        // Invalid ?audio=yes -> immediate 400 Bad Request
+        {
+            int bad_fd = CreateNonBlockingTcpClient(gw.http->local_port());
+            SendAllTcp(bad_fd, std::string("GET /live/") + kDev1 + ".flv?audio=yes HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            std::string bad_resp;
+            bool bad_eof = false;
+            auto poll = gw.loop.RunEvery(5, [&]() {
+                DrainTcp(bad_fd, bad_resp, bad_eof);
+                if (bad_eof) gw.loop.Quit();
+            });
+            auto guard = gw.loop.RunAfter(600, [&]() { gw.loop.Quit(); });
+            gw.loop.Run();
+            gw.loop.CancelTimer(poll);
+            gw.loop.CancelTimer(guard);
+            ::close(bad_fd);
+            EXPECT_TRUE(bad_resp.find("HTTP/1.1 400 Bad Request\r\n") == 0);
+        }
+
+        int fd_vonly = CreateNonBlockingTcpClient(gw.http->local_port());
+        int fd_av = CreateNonBlockingTcpClient(gw.http->local_port());
+        SendAllTcp(fd_vonly, std::string("GET /live/") + kDev1 + ".flv HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        SendAllTcp(fd_av, std::string("GET /live/") + kDev1 + ".flv?audio=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        std::string raw_vonly, raw_av;
+        bool eof_vonly = false, eof_av = false;
+        bool sent_200 = false, got_ack = false, pushed = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+
+        auto poll = gw.loop.RunEvery(10, [&]() {
+            PumpCameraInviteAck(cam_fd, cam_port, gw.sip->local_port(), sent_200, got_ack, gw_rtp_port, gw_ssrc);
+            if (got_ack && !pushed) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h264_pcma);
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 90000, 90000, MakeAnnexB({sps, pps, idr})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 93600, 93600, MakeAnnexB({p1})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, 91800, std::nullopt, std::vector<uint8_t>(320, 0xD5)));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 97200, 97200, MakeAnnexB({p1})));
+                send_ps_raw(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 90000);
+                pushed = true;
+            }
+            DrainTcp(fd_vonly, raw_vonly, eof_vonly);
+            DrainTcp(fd_av, raw_av, eof_av);
+
+            std::string hv, ha;
+            std::vector<uint8_t> fv, fa, hfv, hfa;
+            std::vector<ParsedFlvTag> tv, ta;
+            if (DecodeHttpChunkedBody(raw_vonly, hv, fv) && ParseFlvStream(fv, hfv, tv) &&
+                DecodeHttpChunkedBody(raw_av, ha, fa) && ParseFlvStream(fa, hfa, ta) &&
+                tv.size() >= 3 && ta.size() >= 5) {
+                gw.loop.Quit();
+            }
+        });
+        auto guard = gw.loop.RunAfter(1500, [&]() { gw.loop.Quit(); });
+        gw.loop.Run();
+        gw.loop.CancelTimer(poll);
+        gw.loop.CancelTimer(guard);
+        ::close(fd_vonly);
+        ::close(fd_av);
+        ::close(cam_fd);
+
+        std::string hv, ha;
+        std::vector<uint8_t> fv, fa, hfv, hfa;
+        std::vector<ParsedFlvTag> tv, ta;
+        EXPECT_TRUE(DecodeHttpChunkedBody(raw_vonly, hv, fv));
+        EXPECT_TRUE(ParseFlvStream(fv, hfv, tv));
+        EXPECT_TRUE(hfv == gb28181::BuildFlvHeader(false)); // 0x01 video-only
+        size_t vonly_audio_tags = 0;
+        for (const auto& t : tv) {
+            if (t.tag_type == 8u) ++vonly_audio_tags;
+        }
+        EXPECT_EQ(vonly_audio_tags, 0u);
+
+        EXPECT_TRUE(DecodeHttpChunkedBody(raw_av, ha, fa));
+        EXPECT_TRUE(ParseFlvStream(fa, hfa, ta));
+        EXPECT_TRUE(hfa == gb28181::BuildFlvHeader(true)); // 0x05 video+audio
+        std::vector<ParsedFlvTag> av_audio_tags;
+        for (const auto& t : ta) {
+            if (t.tag_type == 8u) av_audio_tags.push_back(t);
+        }
+        EXPECT_TRUE(av_audio_tags.size() >= 2u);
+        if (av_audio_tags.size() >= 2u) {
+            EXPECT_EQ(av_audio_tags[0].data.size(), 161u);
+            EXPECT_EQ(av_audio_tags[0].data[0], 0x72u); // PCMA
+            EXPECT_EQ(av_audio_tags[0].dts_ms, 20u);    // 1020 - 1000
+            EXPECT_EQ(av_audio_tags[1].data[0], 0x72u);
+            EXPECT_EQ(av_audio_tags[1].dts_ms, 40u);    // 1040 - 1000
+        }
+    }
+
+    // Case 2: H.264 + G.711U with ?audio=1 emits 0x05 header + 0x82 audio tags.
+    {
+        TestGateway gw(1000);
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        int fd = CreateNonBlockingTcpClient(gw.http->local_port());
+        SendAllTcp(fd, std::string("GET /live/") + kDev1 + ".flv?audio=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        std::string raw;
+        bool eof = false, sent_200 = false, got_ack = false, pushed = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+
+        auto poll = gw.loop.RunEvery(10, [&]() {
+            PumpCameraInviteAck(cam_fd, cam_port, gw.sip->local_port(), sent_200, got_ack, gw_rtp_port, gw_ssrc);
+            if (got_ack && !pushed) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h264_pcmu);
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 90000, 90000, MakeAnnexB({sps, pps, idr})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 93600, 93600, MakeAnnexB({p1})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, 91800, std::nullopt, std::vector<uint8_t>(160, 0xFF)));
+                send_ps_raw(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 90000);
+                pushed = true;
+            }
+            DrainTcp(fd, raw, eof);
+            std::string h;
+            std::vector<uint8_t> flv, fhdr;
+            std::vector<ParsedFlvTag> tags;
+            if (DecodeHttpChunkedBody(raw, h, flv) && ParseFlvStream(flv, fhdr, tags) && tags.size() >= 3) {
+                gw.loop.Quit();
+            }
+        });
+        auto guard = gw.loop.RunAfter(1200, [&]() { gw.loop.Quit(); });
+        gw.loop.Run();
+        gw.loop.CancelTimer(poll);
+        gw.loop.CancelTimer(guard);
+        ::close(fd);
+        ::close(cam_fd);
+
+        std::string h;
+        std::vector<uint8_t> flv, fhdr;
+        std::vector<ParsedFlvTag> tags;
+        EXPECT_TRUE(DecodeHttpChunkedBody(raw, h, flv));
+        EXPECT_TRUE(ParseFlvStream(flv, fhdr, tags));
+        EXPECT_TRUE(fhdr == gb28181::BuildFlvHeader(true));
+        bool saw_pcmu = false;
+        for (const auto& t : tags) {
+            if (t.tag_type == 8u && t.data.size() == 161u && t.data[0] == 0x82u) {
+                saw_pcmu = true;
+            }
+        }
+        EXPECT_TRUE(saw_pcmu);
+    }
+
+    // Case 3: H.265 + G.711A with ?audio=1 STILL returns 415 Unsupported Media Type with rtsp:// hint.
+    {
+        TestGateway gw(1000, 4 * 1024 * 1024, 256 * 1024, 10000, "203.0.113.10", 8554);
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        int fd = CreateNonBlockingTcpClient(gw.http->local_port());
+        SendAllTcp(fd, std::string("GET /live/") + kDev1 + ".flv?audio=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        const std::vector<uint8_t> vps = {0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60};
+        const std::vector<uint8_t> hsps = {0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03};
+        const std::vector<uint8_t> hpps = {0x44, 0x01, 0xC1, 0x40};
+        const std::vector<uint8_t> hidr = {0x26, 0x01, 0x80, 0xAA, 0xBB, 0xCC};
+        const std::vector<uint8_t> htrail = {0x02, 0x01, 0x80, 0x11, 0x22, 0x33};
+
+        std::string resp;
+        bool eof = false, sent_200 = false, got_ack = false, pushed = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+
+        auto poll = gw.loop.RunEvery(10, [&]() {
+            PumpCameraInviteAck(cam_fd, cam_port, gw.sip->local_port(), sent_200, got_ack, gw_rtp_port, gw_ssrc);
+            if (got_ack && !pushed) {
+                std::vector<uint8_t> ps;
+                gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                gb28181_test::AppendBytes(ps, psm_h265_pcma);
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 90000, 90000, MakeAnnexB({vps, hsps, hpps, hidr})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, 93600, 93600, MakeAnnexB({htrail})));
+                gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, 91800, std::nullopt, std::vector<uint8_t>(160, 0xD5)));
+                send_ps_raw(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, 90000);
+                pushed = true;
+            }
+            DrainTcp(fd, resp, eof);
+            if (eof) gw.loop.Quit();
+        });
+        auto guard = gw.loop.RunAfter(1200, [&]() { gw.loop.Quit(); });
+        gw.loop.Run();
+        gw.loop.CancelTimer(poll);
+        gw.loop.CancelTimer(guard);
+        ::close(fd);
+        ::close(cam_fd);
+
+        EXPECT_TRUE(eof);
+        EXPECT_TRUE(resp.find("HTTP/1.1 415 Unsupported Media Type\r\n") == 0);
+        EXPECT_TRUE(resp.find("rtsp://203.0.113.10:8554/live/" + std::string(kDev1)) != std::string::npos);
+    }
+
+    // Case 4: ?audio=1 slow-client hitting buffer cap disconnects ONLY itself while healthy ?audio=1 sibling keeps receiving A/V.
+    {
+        TestGateway gw(1000, 32768 /*slow_max*/, 8192 /*write_budget*/, 5000);
+        uint16_t cam_port = 0;
+        int cam_fd = CreateUdpSocket(cam_port);
+        EXPECT_TRUE(cam_fd >= 0);
+        gw.RegisterCamera(cam_fd, cam_port, kDev1);
+
+        int fd_fast = CreateNonBlockingTcpClient(gw.http->local_port());
+        int fd_slow = CreateNonBlockingTcpClient(gw.http->local_port(), 4096);
+        const std::string req = std::string("GET /live/") + kDev1 + ".flv?audio=1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        SendAllTcp(fd_fast, req);
+        SendAllTcp(fd_slow, req);
+
+        std::string raw_fast;
+        bool eof_fast = false, sent_200 = false, got_ack = false;
+        uint16_t gw_rtp_port = 0, rtp_seq = 1;
+        uint32_t gw_ssrc = 0;
+        int pushed = 0, post_drop_pushed = 0;
+
+        EXPECT_TRUE(gw.loop.AddFd(fd_fast, EPOLLIN, [&](uint32_t) {
+            DrainTcp(fd_fast, raw_fast, eof_fast);
+        }));
+
+        auto poll = gw.loop.RunEvery(5, [&]() {
+            PumpCameraInviteAck(cam_fd, cam_port, gw.sip->local_port(), sent_200, got_ack, gw_rtp_port, gw_ssrc);
+            auto st = gw.sm->FindStreamStats(kDev1);
+            if (got_ack && st.has_value() && (st->sinks == 2 || pushed > 0)) {
+                if (gw.http->slow_client_disconnects() < 1 && pushed < 400) {
+                    std::vector<uint8_t> ps;
+                    const int64_t pts = 90000 + static_cast<int64_t>(pushed) * 3600;
+                    if (pushed == 0) {
+                        gb28181_test::AppendBytes(ps, gb28181_test::SpecC1PackHeader(0));
+                        gb28181_test::AppendBytes(ps, psm_h264_pcma);
+                        gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, pts, pts, MakeAnnexB({sps, pps, idr})));
+                    } else {
+                        std::vector<uint8_t> big_p(6000u, 0x44u);
+                        big_p[0] = 0x41; big_p[1] = 0x9A;
+                        gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, pts, pts, MakeAnnexB({big_p})));
+                    }
+                    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, pts, std::nullopt, std::vector<uint8_t>(320, 0xD5)));
+                    send_ps_raw(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, static_cast<uint32_t>(pts));
+                    ++pushed;
+                } else if (gw.http->slow_client_disconnects() >= 1 && post_drop_pushed < 3) {
+                    const int64_t pts = 90000 + static_cast<int64_t>(pushed + post_drop_pushed) * 3600;
+                    std::vector<uint8_t> ps;
+                    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xE0, pts, pts, MakeAnnexB({p1})));
+                    gb28181_test::AppendBytes(ps, gb28181_test::BuildPes(0xC0, pts, std::nullopt, std::vector<uint8_t>(160, 0xD5)));
+                    send_ps_raw(cam_fd, gw_rtp_port, gw_ssrc, rtp_seq, ps, static_cast<uint32_t>(pts));
+                    ++post_drop_pushed;
+                } else if (post_drop_pushed >= 3) {
+                    gw.loop.Quit();
+                }
+            }
+            DrainTcp(fd_fast, raw_fast, eof_fast);
+        });
+        auto guard = gw.loop.RunAfter(3000, [&]() { gw.loop.Quit(); });
+        gw.loop.Run();
+        gw.loop.CancelTimer(poll);
+        gw.loop.CancelTimer(guard);
+        gw.loop.DelFd(fd_fast);
+
+        EXPECT_TRUE(!eof_fast);
+        EXPECT_EQ(gw.http->slow_client_disconnects(), 1u);
+        std::string h;
+        std::vector<uint8_t> flv, fhdr;
+        std::vector<ParsedFlvTag> tags;
+        EXPECT_TRUE(DecodeHttpChunkedBody(raw_fast, h, flv));
+        EXPECT_TRUE(ParseFlvStream(flv, fhdr, tags));
+        EXPECT_TRUE(fhdr == gb28181::BuildFlvHeader(true));
+        size_t audio_cnt = 0;
+        for (const auto& t : tags) {
+            if (t.tag_type == 8u && t.data.size() == 161u && t.data[0] == 0x72u) ++audio_cnt;
+        }
+        EXPECT_TRUE(audio_cnt >= 4u);
+
+        ::close(fd_fast);
+        ::close(fd_slow);
+        ::close(cam_fd);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1565,6 +1890,7 @@ int main() {
     TestSlowClientBackpressureAndWriteBudget();
     TestMidStreamUpstreamByeAndMaxConnections();
     TestH265Flv415AndWebUi();
+    TestHttpFlvAudioOptInAndIsolation();
 
     if (g_failures == 0) {
         std::printf("ALL test_http_flv_server PASSED\n");
