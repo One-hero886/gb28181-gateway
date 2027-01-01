@@ -199,16 +199,21 @@ void TestListDevicesAndStreamsJson() {
         "{\"device_id\":\"34020000001320000002\",\"peer\":\"10.0.0.2:5062\",\"last_seen_ms\":2000,\"channels\":[]}"
         "],\"streams\":["
         "{\"device_id\":\"34020000001320000001\",\"channel_id\":\"34020000001320000001\","
-        "\"state\":\"Streaming\",\"transport\":\"udp\",\"rtp_port\":10000,"
+        "\"state\":\"Streaming\",\"transport\":\"udp\",\"video_codec\":\"unknown\",\"audio_codec\":\"none\","
+        "\"rtp_port\":10000,"
         "\"ssrc\":100000001,\"sinks\":2,\"rtp_received\":120,\"rtp_reordered\":3,\"rtp_lost\":1,\"frames\":45}"
         "]}";
     EXPECT_EQ(json, expected);
 
     snap.transport = "tcp_passive";
     snap.channel_id = "34020000001310000001";
+    snap.video_codec = "h265";
+    snap.audio_codec = "pcma";
     const std::string json_tcp = gb28181::BuildStreamsJson(devices, {snap});
     EXPECT_TRUE(json_tcp.find("\"transport\":\"tcp_passive\"") != std::string::npos);
     EXPECT_TRUE(json_tcp.find("\"channel_id\":\"34020000001310000001\"") != std::string::npos);
+    EXPECT_TRUE(json_tcp.find("\"video_codec\":\"h265\"") != std::string::npos);
+    EXPECT_TRUE(json_tcp.find("\"audio_codec\":\"pcma\"") != std::string::npos);
 
     // JSON escaping check on quotes / backslashes + GB2312 invalid UTF-8 bytes & 0x7F -> \ufffd (valid RFC 8259 UTF-8).
     gb28181::DeviceSession tricky;

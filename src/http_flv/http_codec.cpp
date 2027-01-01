@@ -370,6 +370,10 @@ std::string BuildStreamsJson(const std::vector<DeviceSession>& devices,
         AppendJsonEscaped(out, s.state);
         out += ",\"transport\":";
         AppendJsonEscaped(out, s.transport.empty() ? "udp" : s.transport);
+        out += ",\"video_codec\":";
+        AppendJsonEscaped(out, s.video_codec.empty() ? "unknown" : s.video_codec);
+        out += ",\"audio_codec\":";
+        AppendJsonEscaped(out, s.audio_codec.empty() ? "none" : s.audio_codec);
         out += ",\"rtp_port\":";
         out += std::to_string(s.rtp_port);
         out += ",\"ssrc\":";

@@ -1,6 +1,7 @@
 #include "media/media_source.h"
 
 #include "demux/h264_utils.h"
+#include "demux/h265_utils.h"
 
 #include <algorithm>
 #include <utility>
@@ -77,11 +78,22 @@ void MediaSource::CacheGopFrame(const MediaFramePtr& frame) {
     }
 }
 
+void MediaSource::SetAudioCodec(AudioCodec codec) {
+    audio_codec_ = codec;
+}
+
+VideoConfig MediaSource::video_config() const {
+    return VideoConfig{video_codec_, audio_codec_, vps_, sps_, pps_};
+}
+
 void MediaSource::AddSink(MediaSink* sink) {
     if (sink == nullptr || IsSinkRegistered(sink)) {
         return;
     }
-    const bool wait_idr = ready_ && gop_frames_.empty();
+    const bool has_seq = (video_codec_ == VideoCodec::H265)
+                             ? (!vps_.empty() && !sps_.empty() && !pps_.empty())
+                             : (!sps_.empty() && !pps_.empty());
+    const bool wait_idr = ready_ && (gop_frames_.empty() || !has_seq);
     sinks_.push_back(SinkEntry{sink, wait_idr});
     ++sinks_version_;
 
@@ -90,8 +102,7 @@ void MediaSource::AddSink(MediaSink* sink) {
     }
 
     DestroyGuard guard(destroyed_flag_);
-    const auto sps_copy = sps_;
-    const auto pps_copy = pps_;
+    const VideoConfig cfg_copy = video_config();
     const auto gop_copy = gop_frames_;
 
     const uint64_t initial_ver = sinks_version_;
@@ -99,7 +110,11 @@ void MediaSource::AddSink(MediaSink* sink) {
     if (guard.destroyed) return;
     if (sinks_version_ != initial_ver && !IsSinkRegistered(sink)) return;
 
-    sink->OnSequenceHeader(sps_copy, pps_copy);
+    if (!has_seq) {
+        return;
+    }
+
+    sink->OnVideoConfig(cfg_copy);
     if (guard.destroyed) return;
 
     for (const auto& f : gop_copy) {
@@ -123,56 +138,93 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms,
                                   const uint8_t* data,
                                   size_t len,
                                   std::optional<int64_t> pts_90k,
-                                  std::optional<int64_t> dts_90k) {
-    if (data == nullptr || len == 0) {
+                                  std::optional<int64_t> dts_90k,
+                                  VideoCodec codec) {
+    if (data == nullptr || len == 0 || codec == VideoCodec::Unknown) {
         return;
     }
 
-    H264AvccFrame avcc = AnnexBToAvcc(data, len);
-    bool seq_changed = false;
-    if (!avcc.sps.empty() && avcc.sps != sps_) {
-        sps_ = std::move(avcc.sps);
-        seq_changed = true;
+    if (video_codec_ != VideoCodec::Unknown && video_codec_ != codec) {
+        vps_.clear();
+        sps_.clear();
+        pps_.clear();
+        ClearGopCache();
+        for (auto& entry : sinks_) {
+            entry.waiting_for_idr = true;
+        }
     }
-    if (!avcc.pps.empty() && avcc.pps != pps_) {
-        pps_ = std::move(avcc.pps);
-        seq_changed = true;
+    video_codec_ = codec;
+
+    bool seq_changed = false;
+    bool is_keyframe = false;
+    std::vector<uint8_t> payload;
+
+    if (codec == VideoCodec::H265) {
+        H265HvccFrame hvcc = AnnexBToHvcc(data, len);
+        if (!hvcc.vps.empty() && hvcc.vps != vps_) {
+            vps_ = std::move(hvcc.vps);
+            seq_changed = true;
+        }
+        if (!hvcc.sps.empty() && hvcc.sps != sps_) {
+            sps_ = std::move(hvcc.sps);
+            seq_changed = true;
+        }
+        if (!hvcc.pps.empty() && hvcc.pps != pps_) {
+            pps_ = std::move(hvcc.pps);
+            seq_changed = true;
+        }
+        is_keyframe = hvcc.is_keyframe;
+        payload = std::move(hvcc.hvcc_payload);
+    } else {
+        H264AvccFrame avcc = AnnexBToAvcc(data, len);
+        if (!avcc.sps.empty() && avcc.sps != sps_) {
+            sps_ = std::move(avcc.sps);
+            seq_changed = true;
+        }
+        if (!avcc.pps.empty() && avcc.pps != pps_) {
+            pps_ = std::move(avcc.pps);
+            seq_changed = true;
+        }
+        is_keyframe = avcc.is_keyframe;
+        payload = std::move(avcc.avcc_payload);
     }
 
-    const bool has_seq = !sps_.empty() && !pps_.empty();
+    const bool has_seq = (codec == VideoCodec::H265)
+                             ? (!vps_.empty() && !sps_.empty() && !pps_.empty())
+                             : (!sps_.empty() && !pps_.empty());
     DestroyGuard guard(destroyed_flag_);
 
     if (ready_ && seq_changed && has_seq) {
         // Parameter set changed mid-stream: discard old-parameter GOP and notify active sinks.
         ClearGopCache();
         const auto snapshot = sinks_;
-        const auto sps_copy = sps_;
-        const auto pps_copy = pps_;
+        const VideoConfig cfg_copy = video_config();
         const uint64_t initial_ver = sinks_version_;
         for (const auto& entry : snapshot) {
             if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
-            entry.sink->OnSequenceHeader(sps_copy, pps_copy);
+            entry.sink->OnVideoConfig(cfg_copy);
             if (guard.destroyed) return;
         }
     }
 
-    if (avcc.avcc_payload.empty()) {
+    if (payload.empty()) {
         return;
     }
 
     const bool becoming_ready = !ready_;
-    if (becoming_ready && (!avcc.is_keyframe || !has_seq)) {
+    if (!has_seq || (becoming_ready && !is_keyframe)) {
         ++dropped_pre_idr_frames_;
         return;
     }
 
     auto frame = std::make_shared<MediaFrame>();
-    frame->is_keyframe = avcc.is_keyframe;
+    frame->codec = codec;
+    frame->is_keyframe = is_keyframe;
     frame->pts_ms = pts_ms;
     frame->dts_ms = dts_ms;
     frame->pts_90k = pts_90k.value_or(pts_ms * 90);
     frame->dts_90k = dts_90k.value_or(dts_ms * 90);
-    frame->avcc_payload = std::move(avcc.avcc_payload);
+    frame->avcc_payload = std::move(payload);
 
     ++total_frames_;
     CacheGopFrame(frame);
@@ -187,15 +239,14 @@ void MediaSource::PushAnnexBFrame(int64_t pts_ms,
         }
 
         const auto snapshot = sinks_;
-        const auto sps_copy = sps_;
-        const auto pps_copy = pps_;
+        const VideoConfig cfg_copy = video_config();
         const uint64_t initial_ver = sinks_version_;
         for (const auto& entry : snapshot) {
             if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnStreamReady();
             if (guard.destroyed) return;
             if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
-            entry.sink->OnSequenceHeader(sps_copy, pps_copy);
+            entry.sink->OnVideoConfig(cfg_copy);
             if (guard.destroyed) return;
             if (sinks_version_ != initial_ver && !IsSinkRegistered(entry.sink)) continue;
             entry.sink->OnVideoFrame(frame);

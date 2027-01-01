@@ -840,6 +840,113 @@ void TestReviewRegressions() {
     sip.Stop();
 }
 
+// Test 6: Ticket 12 Cycle 3 — H.265 + G.711A PSM stream through StreamSession -> OnVideoConfig -> StreamStatsSnapshot codec fields
+void TestH265StreamSessionAndApiCodecSnapshot() {
+    gb28181::EventLoop loop;
+    gb28181::SipServerConfig sip_cfg;
+    sip_cfg.bind_ip = "127.0.0.1";
+    sip_cfg.bind_port = 0;
+    sip_cfg.realm = kRealm;
+    sip_cfg.server_id = kServerId;
+    sip_cfg.public_ip = "127.0.0.1";
+    sip_cfg.password = "";
+
+    gb28181::SipServer sip(loop, sip_cfg);
+    EXPECT_TRUE(sip.Start());
+
+    gb28181::PortPool pool(18500, 18510);
+    const size_t initial_free = pool.FreeCount();
+
+    gb28181::StreamManagerConfig mgr_cfg;
+    mgr_cfg.invite_timeout_ms = 500;
+    mgr_cfg.upstream_timeout_ms = 500;
+    mgr_cfg.idle_timeout_ms = 120;
+    gb28181::StreamManager mgr(loop, sip, pool, mgr_cfg);
+
+    UdpPeer cam;
+    EXPECT_TRUE(RegisterCam(loop, cam, sip.local_port(), kDev1, 1));
+
+    struct H265CaptureSink : public gb28181::MediaSink {
+        int ready_count{0};
+        std::vector<gb28181::VideoConfig> configs;
+        std::vector<gb28181::MediaFramePtr> frames;
+        void OnSequenceHeader(const std::vector<uint8_t>&, const std::vector<uint8_t>&) override {}
+        void OnVideoConfig(const gb28181::VideoConfig& cfg) override { configs.push_back(cfg); }
+        void OnVideoFrame(const gb28181::MediaFramePtr& f) override { frames.push_back(f); }
+        void OnStreamReady() override { ++ready_count; }
+        void OnStreamError(int, const char*) override {}
+    } sink;
+
+    EXPECT_TRUE(mgr.Subscribe(kDev1, &sink));
+    gb28181::SipMessage inv;
+    EXPECT_TRUE(RecvOneSip(loop, cam, inv));
+    gb28181::GbSdpInfo sdp;
+    EXPECT_TRUE(gb28181::ParseGbSdp(inv.body, sdp));
+    EXPECT_TRUE(cam.SendStr(sip.local_port(), Make200OkWithSdp(inv, kDev1, sdp.ssrc, "h265-t")));
+    gb28181::SipMessage ack;
+    EXPECT_TRUE(RecvOneSip(loop, cam, ack));
+
+    // Build PS pack with PSM (0x24 H.265 + 0x90 G.711A) + H.265 VPS/SPS/PPS/IDR + TRAIL_N
+    const std::vector<uint8_t> psm = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x24, 0xE0, 0x00, 0x00,
+        0x90, 0xC0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const std::vector<uint8_t> idr_es = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x60, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x40,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xAA, 0xBB
+    };
+    const std::vector<uint8_t> p_es = {
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0xCC, 0xDD
+    };
+
+    std::vector<uint8_t> ps1;
+    gb28181_test::AppendBytes(ps1, gb28181_test::SpecC1PackHeader());
+    gb28181_test::AppendBytes(ps1, psm);
+    gb28181_test::AppendBytes(ps1, gb28181_test::BuildPes(0xE0, 9000, std::nullopt, idr_es));
+    std::vector<uint8_t> ps2;
+    gb28181_test::AppendBytes(ps2, gb28181_test::SpecC1PackHeader());
+    gb28181_test::AppendBytes(ps2, gb28181_test::BuildPes(0xE0, 12600, std::nullopt, p_es));
+
+    const auto r1 = BuildRtpPacket(1, 9000, sdp.ssrc, ps1);
+    const auto r2 = BuildRtpPacket(2, 12600, sdp.ssrc, ps2);
+    cam.SendTo(sdp.port, r1.data(), r1.size());
+    cam.SendTo(sdp.port, r2.data(), r2.size());
+    RunForMs(loop, 40);
+
+    EXPECT_EQ(sink.ready_count, 1);
+    EXPECT_EQ(sink.configs.size(), static_cast<size_t>(1));
+    if (!sink.configs.empty()) {
+        EXPECT_TRUE(sink.configs[0].video_codec == gb28181::VideoCodec::H265);
+        EXPECT_TRUE(sink.configs[0].audio_codec == gb28181::AudioCodec::G711A);
+        EXPECT_TRUE((sink.configs[0].vps == std::vector<uint8_t>{0x40, 0x01, 0x0C, 0x80}));
+    }
+    EXPECT_TRUE(!sink.frames.empty());
+    if (!sink.frames.empty()) {
+        EXPECT_TRUE(sink.frames[0]->codec == gb28181::VideoCodec::H265);
+        EXPECT_TRUE(sink.frames[0]->is_keyframe);
+    }
+
+    const auto snap = mgr.FindStreamStats(kDev1);
+    EXPECT_TRUE(snap.has_value());
+    if (snap.has_value()) {
+        EXPECT_EQ(snap->video_codec, std::string("h265"));
+        EXPECT_EQ(snap->audio_codec, std::string("pcma"));
+    }
+
+    mgr.Unsubscribe(kDev1, &sink);
+    gb28181::SipMessage bye;
+    EXPECT_TRUE(RecvOneSip(loop, cam, bye, 300));
+    EXPECT_EQ(bye.method, std::string("BYE"));
+    EXPECT_EQ(mgr.ActiveStreamCount(), static_cast<size_t>(0));
+    EXPECT_EQ(pool.FreeCount(), initial_free);
+    sip.Stop();
+}
+
 } // namespace
 
 int main() {
@@ -848,6 +955,7 @@ int main() {
     TestParallelStreamIsolationOnUpstreamSilence();
     TestDeviceOfflineAndSupersededTeardown();
     TestReviewRegressions();
+    TestH265StreamSessionAndApiCodecSnapshot();
 
     if (g_failures == 0) {
         std::cout << "[PASS] test_stream_manager\n";

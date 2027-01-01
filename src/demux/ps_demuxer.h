@@ -14,10 +14,21 @@ enum class PsCodecType : uint8_t {
     Unknown = 0x00,
     H264 = 0x1B,
     H265 = 0x24,
-    G711A = 0x90
+    G711A = 0x90,
+    G711U = 0x91
 };
 
+// Maps MPEG-PS Program Stream Map (0xBC) stream_type byte to PsCodecType.
+PsCodecType MapPsStreamType(uint8_t stream_type);
+
+// Parses a single MPEG-PS Program Stream Map packet (00 00 01 BC ...) into out_map.
+// On malformed/truncated input returns false without modifying out_map.
+bool ParsePsProgramStreamMap(const uint8_t* p,
+                             size_t total_len,
+                             std::unordered_map<uint8_t, PsCodecType>& out_map);
+
 struct PsVideoFrame {
+    PsCodecType codec{PsCodecType::H264};
     int64_t pts_90k{0};
     int64_t dts_90k{0};
     int64_t pts_ms{0};
@@ -56,6 +67,8 @@ public:
 
     const PsDemuxStats& stats() const { return stats_; }
     const std::unordered_map<uint8_t, PsCodecType>& stream_map() const { return stream_map_; }
+    PsCodecType detected_video_codec() const;
+    PsCodecType detected_audio_codec() const;
 
     static std::optional<int64_t> ParsePesTimestamp(const uint8_t* p, size_t len);
 
@@ -95,6 +108,7 @@ private:
     size_t zero_len_pes_scan_pos_{0};
     std::unordered_map<uint8_t, PsCodecType> stream_map_;
     std::optional<uint8_t> active_video_stream_id_;
+    PsCodecType active_video_codec_{PsCodecType::H264};
     PsDemuxStats stats_;
 
     std::vector<uint8_t> es_buf_;

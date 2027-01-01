@@ -399,6 +399,133 @@ void TestReentrantSinkRemovalSafety() {
     EXPECT_EQ(s3.frames.size(), s3_before);
 }
 
+// 5. Ticket 12 Cycle 3: H.265 requires VPS+SPS+PPS+IRAP to become ready; mid-stream param change clears GOP & re-emits OnVideoConfig
+void TestH265VideoConfigPreVpsDropAndMidStreamChange() {
+    struct H265Sink : public gb28181::MediaSink {
+        std::vector<std::string> events;
+        std::vector<gb28181::VideoConfig> configs;
+        std::vector<gb28181::MediaFramePtr> frames;
+        int legacy_seq_calls{0};
+
+        void OnSequenceHeader(const std::vector<uint8_t>&, const std::vector<uint8_t>&) override {
+            ++legacy_seq_calls;
+        }
+        void OnVideoConfig(const gb28181::VideoConfig& cfg) override {
+            configs.push_back(cfg);
+            events.push_back("cfg");
+        }
+        void OnVideoFrame(const gb28181::MediaFramePtr& frame) override {
+            frames.push_back(frame);
+            events.push_back(frame->is_keyframe ? "irap" : "p");
+        }
+        void OnStreamReady() override { events.push_back("ready"); }
+        void OnStreamError(int, const char*) override { events.push_back("err"); }
+    };
+
+    gb28181::MediaSource src;
+    src.SetAudioCodec(gb28181::AudioCodec::G711A);
+    H265Sink h265_sink;
+    FakeSink legacy_sink; // Uses default OnVideoConfig bridge (must NOT receive H.265 OnSequenceHeader!)
+    src.AddSink(&h265_sink);
+    src.AddSink(&legacy_sink);
+
+    const std::vector<uint8_t> vps1 = {0x40, 0x01, 0x0C, 0x80};
+    const std::vector<uint8_t> sps1 = {0x42, 0x01, 0x60, 0x80};
+    const std::vector<uint8_t> pps1 = {0x44, 0x01, 0xC1, 0x40};
+    const std::vector<uint8_t> idr1 = {0x26, 0x01, 0x80, 0x11};
+    const std::vector<uint8_t> trail = {0x00, 0x01, 0x80, 0x22};
+
+    // Missing VPS (only SPS + PPS + IDR_W_RADL) -> MUST NOT become ready, dropped as pre-IDR
+    const auto no_vps_au = MakeAnnexB({sps1, pps1, idr1});
+    src.PushAnnexBFrame(0, 0, no_vps_au.data(), no_vps_au.size(), 0, 0, gb28181::VideoCodec::H265);
+    EXPECT_TRUE(!src.is_ready());
+    EXPECT_EQ(src.dropped_pre_idr_frames(), 1ULL);
+    EXPECT_EQ(h265_sink.configs.size(), static_cast<size_t>(0));
+    EXPECT_EQ(h265_sink.frames.size(), static_cast<size_t>(0));
+
+    // VPS + CRA_NUT arrives -> now ready -> fires OnStreamReady -> OnVideoConfig -> OnVideoFrame
+    const std::vector<uint8_t> cra = {0x2A, 0x01, 0x80, 0x33};
+    const auto ready_au = MakeAnnexB({vps1, cra});
+    src.PushAnnexBFrame(40, 40, ready_au.data(), ready_au.size(), 3600, 3600, gb28181::VideoCodec::H265);
+    EXPECT_TRUE(src.is_ready());
+    EXPECT_TRUE(src.video_codec() == gb28181::VideoCodec::H265);
+    EXPECT_TRUE(src.audio_codec() == gb28181::AudioCodec::G711A);
+    EXPECT_EQ(h265_sink.events.size(), static_cast<size_t>(3));
+    if (h265_sink.events.size() == 3) {
+        EXPECT_EQ(h265_sink.events[0], std::string("ready"));
+        EXPECT_EQ(h265_sink.events[1], std::string("cfg"));
+        EXPECT_EQ(h265_sink.events[2], std::string("irap"));
+    }
+    EXPECT_EQ(h265_sink.configs.size(), static_cast<size_t>(1));
+    if (!h265_sink.configs.empty()) {
+        EXPECT_TRUE(h265_sink.configs[0].video_codec == gb28181::VideoCodec::H265);
+        EXPECT_TRUE(h265_sink.configs[0].audio_codec == gb28181::AudioCodec::G711A);
+        EXPECT_TRUE(h265_sink.configs[0].vps == vps1);
+        EXPECT_TRUE(h265_sink.configs[0].sps == sps1);
+        EXPECT_TRUE(h265_sink.configs[0].pps == pps1);
+    }
+    EXPECT_EQ(h265_sink.frames.size(), static_cast<size_t>(1));
+    if (!h265_sink.frames.empty()) {
+        EXPECT_TRUE(h265_sink.frames[0]->codec == gb28181::VideoCodec::H265);
+        EXPECT_TRUE(h265_sink.frames[0]->is_keyframe);
+    }
+    // Legacy sink default OnVideoConfig only bridges H.264 to OnSequenceHeader
+    EXPECT_EQ(legacy_sink.sps_history.size(), static_cast<size_t>(0));
+
+    // Push TRAIL_N non-keyframe -> GOP has 2 frames
+    const auto p_au = MakeAnnexB({trail});
+    src.PushAnnexBFrame(80, 80, p_au.data(), p_au.size(), 7200, 7200, gb28181::VideoCodec::H265);
+    EXPECT_EQ(src.gop_frame_count(), static_cast<size_t>(2));
+
+    // Mid-stream PPS change -> clears old GOP & re-emits OnVideoConfig before new IRAP
+    const std::vector<uint8_t> pps2 = {0x44, 0x01, 0xC2, 0x80};
+    const auto changed_au = MakeAnnexB({pps2, idr1});
+    src.PushAnnexBFrame(120, 120, changed_au.data(), changed_au.size(), 10800, 10800, gb28181::VideoCodec::H265);
+    EXPECT_EQ(h265_sink.configs.size(), static_cast<size_t>(2));
+    if (h265_sink.configs.size() >= 2) {
+        EXPECT_TRUE(h265_sink.configs[1].pps == pps2);
+    }
+    EXPECT_EQ(src.gop_frame_count(), static_cast<size_t>(1));
+
+    // Late joiner gets updated VideoConfig (with VPS/SPS/PPS2) + only the new IRAP
+    H265Sink late;
+    src.AddSink(&late);
+    EXPECT_EQ(late.configs.size(), static_cast<size_t>(1));
+    if (!late.configs.empty()) {
+        EXPECT_TRUE(late.configs[0].vps == vps1);
+        EXPECT_TRUE(late.configs[0].pps == pps2);
+    }
+    EXPECT_EQ(late.frames.size(), static_cast<size_t>(1));
+    if (!late.frames.empty()) {
+        EXPECT_EQ(late.frames[0]->pts_ms, 120);
+    }
+
+    // Mid-stream codec switch (H265 -> H264 missing PPS): must drop unconfigured frame, NOT deliver empty config to late joiners,
+    // and recover cleanly once full H264 SPS+PPS+IDR arrives.
+    const auto h264_sps_only_idr = MakeAnnexB({{0x67, 0x42, 0xC0, 0x1F}, {0x65, 0x88, 0x01}});
+    const uint64_t drops_before = src.dropped_pre_idr_frames();
+    const size_t h265_frames_before = h265_sink.frames.size();
+    src.PushAnnexBFrame(160, 160, h264_sps_only_idr.data(), h264_sps_only_idr.size(),
+                        14400, 14400, gb28181::VideoCodec::H264);
+    EXPECT_EQ(src.dropped_pre_idr_frames(), drops_before + 1ULL);
+    EXPECT_EQ(h265_sink.frames.size(), h265_frames_before);
+    EXPECT_EQ(src.gop_frame_count(), static_cast<size_t>(0));
+
+    H265Sink join_mid_switch;
+    src.AddSink(&join_mid_switch);
+    EXPECT_EQ(join_mid_switch.configs.size(), static_cast<size_t>(0)); // Must NOT receive empty VideoConfig!
+
+    const auto h264_full_idr = MakeAnnexB({{0x68, 0xCB, 0x80}, {0x65, 0x88, 0x02}});
+    src.PushAnnexBFrame(200, 200, h264_full_idr.data(), h264_full_idr.size(),
+                        18000, 18000, gb28181::VideoCodec::H264);
+    EXPECT_EQ(join_mid_switch.configs.size(), static_cast<size_t>(1));
+    EXPECT_EQ(join_mid_switch.frames.size(), static_cast<size_t>(1));
+    if (!join_mid_switch.frames.empty()) {
+        EXPECT_TRUE(join_mid_switch.frames[0]->codec == gb28181::VideoCodec::H264);
+        EXPECT_TRUE(join_mid_switch.frames[0]->is_keyframe);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -406,6 +533,7 @@ int main() {
     TestMidStreamSpsPpsChange();
     TestBoundedGopCacheByteCap();
     TestReentrantSinkRemovalSafety();
+    TestH265VideoConfigPreVpsDropAndMidStreamChange();
 
     if (g_failures == 0) {
         std::cout << "[PASS] test_media_source\n";

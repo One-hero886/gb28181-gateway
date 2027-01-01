@@ -137,6 +137,32 @@ public:
         stream_ready_ = true;
     }
 
+    void OnVideoConfig(const VideoConfig& cfg) override {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
+            return;
+        }
+        if (cfg.video_codec != VideoCodec::H264) {
+            if (subscribed_) {
+                subscribed_ = false;
+                server_.stream_manager_.Unsubscribe(channel_id_, this);
+            }
+            stream_ready_ = false;
+            ClearPendingGop();
+            if (state_ == ConnState::PendingDescribe) {
+                const std::string resp =
+                    BuildRtspResponse(501, "Not Implemented", pending_describe_cseq_);
+                state_ = ConnState::Init;
+                channel_id_.clear();
+                ArmIdleTimer();
+                (void)EnqueueBytes(StringToBytes(resp), false);
+            } else {
+                server_.CloseSession(fd_);
+            }
+            return;
+        }
+        OnSequenceHeader(cfg.sps, cfg.pps);
+    }
+
     void OnSequenceHeader(const std::vector<uint8_t>& sps,
                           const std::vector<uint8_t>& pps) override {
         if (state_ == ConnState::Closing || state_ == ConnState::Draining) {
@@ -169,7 +195,8 @@ public:
     }
 
     void OnVideoFrame(const MediaFramePtr& frame) override {
-        if (state_ == ConnState::Closing || state_ == ConnState::Draining || !frame) {
+        if (state_ == ConnState::Closing || state_ == ConnState::Draining || !frame ||
+            frame->codec != VideoCodec::H264) {
             return;
         }
         if (state_ == ConnState::Described || state_ == ConnState::Ready) {

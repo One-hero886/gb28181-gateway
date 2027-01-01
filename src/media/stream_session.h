@@ -42,6 +42,8 @@ struct StreamStatsSnapshot {
     std::string channel_id;
     std::string state;
     std::string transport{"udp"};
+    std::string video_codec{"unknown"};
+    std::string audio_codec{"none"};
     uint16_t rtp_port{0};
     uint32_t ssrc{0};
     size_t sinks{0};

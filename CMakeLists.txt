@@ -119,6 +119,10 @@ add_executable(test_h264_utils tests/test_h264_utils.cpp)
 target_link_libraries(test_h264_utils PRIVATE gw_demux)
 add_test(NAME h264_utils COMMAND test_h264_utils)
 
+add_executable(test_h265_utils tests/test_h265_utils.cpp)
+target_link_libraries(test_h265_utils PRIVATE gw_demux)
+add_test(NAME h265_utils COMMAND test_h265_utils)
+
 add_executable(test_ps_demuxer tests/test_ps_demuxer.cpp)
 target_link_libraries(test_ps_demuxer PRIVATE gw_demux)
 add_test(NAME ps_demuxer COMMAND test_ps_demuxer)

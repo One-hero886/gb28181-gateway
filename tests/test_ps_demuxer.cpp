@@ -87,7 +87,26 @@ void TestSpecC2VideoPesPtsAndIgnoreAudioAndH265() {
     assert(frames[0].dts_ms == 500);
     assert((frames[0].annexb_data == std::vector<uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}));
 
-    // PSM mapping 0xE0 -> H.265 (0x24): must ignore video PES safely
+    // PSM mapping 0xE0 -> unsupported MPEG-2 video (0x02): must ignore video PES safely
+    std::vector<PsVideoFrame> mpeg2_frames;
+    PsDemuxer mpeg2_demuxer([&](const PsVideoFrame& f) { mpeg2_frames.push_back(f); });
+    const std::vector<uint8_t> mpeg2_psm = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x04,
+        0x02, 0xE0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const auto mpeg2_pes = BuildPes(0xE0, 90000, std::nullopt, {0x00, 0x00, 0x01, 0xB3, 0x11, 0x22});
+    mpeg2_demuxer.Feed(mpeg2_psm.data(), mpeg2_psm.size());
+    mpeg2_demuxer.Feed(mpeg2_pes.data(), mpeg2_pes.size());
+    mpeg2_demuxer.Flush();
+
+    assert(mpeg2_demuxer.stream_map().at(0xE0) == PsCodecType::Unknown);
+    assert(mpeg2_demuxer.stats().video_pes_packets == 0);
+    assert(mpeg2_demuxer.stats().ignored_non_h264_pes == 1);
+    assert(mpeg2_frames.empty());
+
+    // PSM mapping 0xE0 -> H.265 (0x24): v3 accepts and tags codec=H265
     std::vector<PsVideoFrame> h265_frames;
     PsDemuxer h265_demuxer([&](const PsVideoFrame& f) { h265_frames.push_back(f); });
     const std::vector<uint8_t> h265_psm = {
@@ -102,9 +121,10 @@ void TestSpecC2VideoPesPtsAndIgnoreAudioAndH265() {
     h265_demuxer.Flush();
 
     assert(h265_demuxer.stream_map().at(0xE0) == PsCodecType::H265);
-    assert(h265_demuxer.stats().video_pes_packets == 0);
-    assert(h265_demuxer.stats().ignored_non_h264_pes == 1);
-    assert(h265_frames.empty());
+    assert(h265_demuxer.stats().video_pes_packets == 1);
+    assert(h265_demuxer.stats().ignored_non_h264_pes == 0);
+    assert(h265_frames.size() == 1);
+    assert(h265_frames[0].codec == PsCodecType::H265);
 }
 
 // Spec C3: Cross-PES start-code tear (00 00 | 00 01 41 9A ...) fed in 7-byte chunks
@@ -542,6 +562,296 @@ void TestBufferAndEsOverflow16MbResync() {
     assert((frames[0].annexb_data == std::vector<uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x33}));
 }
 
+// Ticket 12 Cycle 1: PSM pure parser + stream_type mapping (5 fixed samples)
+void TestV3Cycle1PsmCodecMapping() {
+    // Sample 1: H.265 (0x24 -> 0xE0) + G.711A (0x90 -> 0xC0) with non-zero ps_info_len & es_info_len
+    const std::vector<uint8_t> psm_h265_pcma = {
+        0x00, 0x00, 0x01, 0xBC,
+        0x00, 0x1B,             // packet_length = 27 (total = 33B)
+        0xE1, 0xFF,             // current_next=1, version=1, marker
+        0x00, 0x04,             // program_stream_info_length = 4
+        0x40, 0x02, 0xAA, 0xBB, // 4B program descriptor
+        0x00, 0x0D,             // elementary_stream_map_length = 13 (7 + 6)
+        0x24, 0xE0, 0x00, 0x03, 0x11, 0x22, 0x33, // H.265 on 0xE0 with 3B descriptor
+        0x90, 0xC0, 0x00, 0x02, 0x44, 0x55,       // G.711A on 0xC0 with 2B descriptor
+        0x00, 0x00, 0x00, 0x00                    // CRC32 placeholder
+    };
+    assert(psm_h265_pcma.size() == 33);
+    std::unordered_map<uint8_t, PsCodecType> map1;
+    assert(ParsePsProgramStreamMap(psm_h265_pcma.data(), psm_h265_pcma.size(), map1));
+    assert(map1.size() == 2);
+    assert(map1.at(0xE0) == PsCodecType::H265);
+    assert(map1.at(0xC0) == PsCodecType::G711A);
+
+    {
+        PsDemuxer demuxer([](const PsVideoFrame&) {});
+        assert(demuxer.detected_video_codec() == PsCodecType::Unknown);
+        assert(demuxer.detected_audio_codec() == PsCodecType::Unknown);
+        demuxer.Feed(psm_h265_pcma.data(), psm_h265_pcma.size());
+        assert(demuxer.detected_video_codec() == PsCodecType::H265);
+        assert(demuxer.detected_audio_codec() == PsCodecType::G711A);
+    }
+
+    // Sample 2: H.264 (0x1B -> 0xE0) + G.711U (0x91 -> 0xC0)
+    const std::vector<uint8_t> psm_h264_pcmu = {
+        0x00, 0x00, 0x01, 0xBC,
+        0x00, 0x12,             // packet_length = 18 (total = 24B)
+        0xE1, 0xFF,
+        0x00, 0x00,             // ps_info_len = 0
+        0x00, 0x08,             // es_map_len = 8
+        0x1B, 0xE0, 0x00, 0x00, // H.264 on 0xE0
+        0x91, 0xC0, 0x00, 0x00, // G.711U on 0xC0
+        0x00, 0x00, 0x00, 0x00
+    };
+    assert(psm_h264_pcmu.size() == 24);
+    std::unordered_map<uint8_t, PsCodecType> map2;
+    assert(ParsePsProgramStreamMap(psm_h264_pcmu.data(), psm_h264_pcmu.size(), map2));
+    assert(map2.at(0xE0) == PsCodecType::H264);
+    assert(map2.at(0xC0) == PsCodecType::G711U);
+
+    {
+        PsDemuxer demuxer([](const PsVideoFrame&) {});
+        demuxer.Feed(psm_h264_pcmu.data(), psm_h264_pcmu.size());
+        assert(demuxer.detected_video_codec() == PsCodecType::H264);
+        assert(demuxer.detected_audio_codec() == PsCodecType::G711U);
+    }
+
+    // Sample 3: Unknown stream_type mapping (0x0F AAC, 0x81 AC3, 0x00, 0xFF)
+    assert(MapPsStreamType(0x1B) == PsCodecType::H264);
+    assert(MapPsStreamType(0x24) == PsCodecType::H265);
+    assert(MapPsStreamType(0x90) == PsCodecType::G711A);
+    assert(MapPsStreamType(0x91) == PsCodecType::G711U);
+    assert(MapPsStreamType(0x0F) == PsCodecType::Unknown);
+    assert(MapPsStreamType(0x81) == PsCodecType::Unknown);
+    assert(MapPsStreamType(0x00) == PsCodecType::Unknown);
+    assert(MapPsStreamType(0xFF) == PsCodecType::Unknown);
+
+    const std::vector<uint8_t> psm_unknown_audio = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x1B, 0xE0, 0x00, 0x00,
+        0x0F, 0xC0, 0x00, 0x00, // AAC -> Unknown
+        0x00, 0x00, 0x00, 0x00
+    };
+    {
+        PsDemuxer demuxer([](const PsVideoFrame&) {});
+        demuxer.Feed(psm_unknown_audio.data(), psm_unknown_audio.size());
+        assert(demuxer.stream_map().at(0xC0) == PsCodecType::Unknown);
+        assert(demuxer.detected_video_codec() == PsCodecType::H264);
+        assert(demuxer.detected_audio_codec() == PsCodecType::Unknown);
+    }
+
+    // Sample 4: Malformed / truncated PSMs return false and leave out_map intact (0 OOB under ASan)
+    std::unordered_map<uint8_t, PsCodecType> guarded{{0xE0, PsCodecType::H264}};
+    assert(!ParsePsProgramStreamMap(nullptr, 24, guarded));
+    assert(!ParsePsProgramStreamMap(psm_h264_pcmu.data(), 11, guarded));
+    // Bad start code
+    std::vector<uint8_t> bad_sc = psm_h264_pcmu;
+    bad_sc[3] = 0xBB;
+    assert(!ParsePsProgramStreamMap(bad_sc.data(), bad_sc.size(), guarded));
+    // ps_info_len overflow
+    const std::vector<uint8_t> bad_ps_info = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x08, 0xE1, 0xFF,
+        0x00, 0xFF, 0x00, 0x00, 0x00, 0x00
+    };
+    assert(!ParsePsProgramStreamMap(bad_ps_info.data(), bad_ps_info.size(), guarded));
+    // es_map_len overflow
+    const std::vector<uint8_t> bad_es_map = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x0A, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x40, 0x24, 0xE0, 0x00, 0x00
+    };
+    assert(!ParsePsProgramStreamMap(bad_es_map.data(), bad_es_map.size(), guarded));
+    // es_info_len overflow inside es_map
+    const std::vector<uint8_t> bad_es_info = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x04, 0x24, 0xE0, 0x00, 0x05,
+        0x00, 0x00, 0x00, 0x00
+    };
+    assert(!ParsePsProgramStreamMap(bad_es_info.data(), bad_es_info.size(), guarded));
+    // <16B CRC-less PSM must be rejected
+    const std::vector<uint8_t> no_crc_psm = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x06, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x00
+    };
+    assert(!ParsePsProgramStreamMap(no_crc_psm.data(), no_crc_psm.size(), guarded));
+    // es_map_len invading 4B CRC32 must be rejected so CRC bytes cannot hijack stream_map_
+    const std::vector<uint8_t> crc_invade_psm = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x0C,
+        0x1B, 0xE0, 0x00, 0x00,
+        0x90, 0xC0, 0x00, 0x00,
+        0x24, 0xE0, 0x00, 0x00
+    };
+    assert(!ParsePsProgramStreamMap(crc_invade_psm.data(), crc_invade_psm.size(), guarded));
+    // packet_len mismatch vs total_len must be rejected
+    assert(!ParsePsProgramStreamMap(psm_h264_pcmu.data(), psm_h264_pcmu.size() - 2, guarded));
+    assert(guarded.size() == 1 && guarded.at(0xE0) == PsCodecType::H264);
+
+    // Valid PSM #2 removing audio track replaces map cleanly without retaining stale 0xC0
+    {
+        PsDemuxer demuxer([](const PsVideoFrame&) {});
+        demuxer.Feed(psm_h265_pcma.data(), psm_h265_pcma.size());
+        assert(demuxer.detected_audio_codec() == PsCodecType::G711A);
+        const std::vector<uint8_t> video_only_psm = {
+            0x00, 0x00, 0x01, 0xBC, 0x00, 0x0E, 0xE1, 0xFF,
+            0x00, 0x00, 0x00, 0x04,
+            0x24, 0xE0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        demuxer.Feed(video_only_psm.data(), video_only_psm.size());
+        assert(demuxer.detected_video_codec() == PsCodecType::H265);
+        assert(demuxer.detected_audio_codec() == PsCodecType::Unknown);
+        assert(demuxer.stream_map().count(0xC0) == 0);
+    }
+
+    // Sample 5: No-PSM stream with video PES (0xE0) + audio PES (0xC0) -> H.264 video fallback, audio Unknown
+    {
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+        const auto vpes = BuildPes(0xE0, 9000, std::nullopt, {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x01});
+        const auto apes = BuildPes(0xC0, 9000, std::nullopt, std::vector<uint8_t>(160, 0x55));
+        demuxer.Feed(vpes.data(), vpes.size());
+        demuxer.Feed(apes.data(), apes.size());
+        demuxer.Flush();
+        assert(demuxer.stream_map().empty());
+        assert(demuxer.detected_video_codec() == PsCodecType::H264);
+        assert(demuxer.detected_audio_codec() == PsCodecType::Unknown);
+        assert(frames.size() == 1);
+    }
+}
+
+// Ticket 12 Cycle 3: Streaming H.265 PS demux (multi-slice, TRAIL_N=0, B-frame PTS/DTS,
+// cross-PES tear, PES_packet_length=0, 33-bit wrap, and 16MB overflow resync)
+void TestV3Cycle3H265StreamingDemux() {
+    const std::vector<uint8_t> psm_h265_pcma = {
+        0x00, 0x00, 0x01, 0xBC, 0x00, 0x12, 0xE1, 0xFF,
+        0x00, 0x00, 0x00, 0x08,
+        0x24, 0xE0, 0x00, 0x00, // H.265
+        0x90, 0xC0, 0x00, 0x00, // G.711A
+        0x00, 0x00, 0x00, 0x00
+    };
+
+    // AU0: VPS + SPS + PPS + multi-slice IDR_W_RADL (first_slice=1 then first_slice=0)
+    const std::vector<uint8_t> au0 = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x60, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x40,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0x11,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x00, 0x22 // continuation slice -> MUST stay in AU0
+    };
+    // AU1: TRAIL_N (nal_type == 0, temporal_id_plus1=1, first_slice=1) with B-frame PTS > DTS
+    const std::vector<uint8_t> au1 = {
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x33, 0x44
+    };
+    // AU2: CRA_NUT (type=21) preceded by AUD(35)
+    const std::vector<uint8_t> au2 = {
+        0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50,
+        0x00, 0x00, 0x00, 0x01, 0x2A, 0x01, 0x80, 0x55
+    };
+
+    // Part A: Chunked feed (5B chunks) + PES_packet_length=0 + B-frame PTS/DTS + multi-slice + TRAIL_N
+    {
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+
+        std::vector<uint8_t> stream;
+        AppendBytes(stream, SpecC1PackHeader());
+        AppendBytes(stream, psm_h265_pcma);
+        AppendBytes(stream, BuildPes(0xE0, 9000, 9000, au0, /*zero_length=*/true));
+        AppendBytes(stream, SpecC1PackHeader());
+        AppendBytes(stream, BuildPes(0xE0, 19800, 12600, au1));
+        AppendBytes(stream, BuildPes(0xE0, 16200, 16200, au2));
+
+        FeedInChunks(demuxer, stream, 5);
+        demuxer.Flush();
+
+        assert(demuxer.detected_video_codec() == PsCodecType::H265);
+        assert(demuxer.detected_audio_codec() == PsCodecType::G711A);
+        assert(frames.size() == 3);
+        assert(frames[0].codec == PsCodecType::H265);
+        assert(frames[0].pts_90k == 9000 && frames[0].dts_90k == 9000);
+        assert(frames[0].annexb_data == au0);
+        assert(frames[1].codec == PsCodecType::H265);
+        assert(frames[1].pts_90k == 19800 && frames[1].dts_90k == 12600);
+        assert(frames[1].annexb_data == au1);
+        assert(frames[2].codec == PsCodecType::H265);
+        assert(frames[2].pts_90k == 16200 && frames[2].dts_90k == 16200);
+        assert(frames[2].annexb_data == au2);
+    }
+
+    // Part B: Split right across 2B H.265 NAL header (00 | 01 80 BB) + non-3600 33-bit PTS wrap
+    // (kWrap - 1800 -> 5400, delta 7200 != 3600 fallback, proving UnwrapTimestamp33 & au_match_limit work)
+    {
+        constexpr int64_t kWrap = int64_t{1} << 33;
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+
+        demuxer.Feed(psm_h265_pcma.data(), psm_h265_pcma.size());
+        const auto p1 = BuildPes(0xE0, kWrap - 1800, std::nullopt,
+                                 {0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xAA,
+                                  0x00, 0x00, 0x00, 0x01, 0x00});
+        const auto p2 = BuildPes(0xE0, 5400, std::nullopt, {0x01, 0x80, 0xBB});
+        demuxer.Feed(p1.data(), p1.size());
+        assert(frames.empty()); // Waiting for 2nd NAL header byte + 3rd byte first_slice
+        demuxer.Feed(p2.data(), p2.size());
+        assert(frames.size() == 1);
+        demuxer.Flush();
+        assert(frames.size() == 2);
+        assert(frames[0].pts_90k == kWrap - 1800);
+        assert(frames[1].pts_90k == kWrap + 5400);
+        assert(frames[1].pts_90k > frames[0].pts_90k);
+        assert((frames[1].annexb_data == std::vector<uint8_t>{0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0xBB}));
+    }
+
+    // Part C: Back-to-back start codes actually emit a valid H.265 frame, AND single-PES coalesced multi-AU
+    {
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+        demuxer.Feed(psm_h265_pcma.data(), psm_h265_pcma.size());
+
+        // Single PES carrying back-to-back start code + 2 complete H.265 AUs (coalesced PES)
+        const auto coalesced = BuildPes(0xE0, 9000, std::nullopt, {
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xEE,
+            0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0xDD
+        });
+        demuxer.Feed(coalesced.data(), coalesced.size());
+        assert(frames.size() == 1);
+        demuxer.Flush();
+        assert(frames.size() == 2);
+        assert(frames[0].codec == PsCodecType::H265 && frames[0].pts_90k == 9000);
+        assert((frames[0].annexb_data == std::vector<uint8_t>{0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xEE}));
+        assert(frames[1].codec == PsCodecType::H265 && frames[1].pts_90k == 12600);
+        assert((frames[1].annexb_data == std::vector<uint8_t>{0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0xDD}));
+    }
+
+    // Part D: 16MB ES overflow resyncs cleanly to subsequent H.265 frame
+    {
+        std::vector<PsVideoFrame> frames;
+        PsDemuxer demuxer([&](const PsVideoFrame& f) { frames.push_back(f); });
+        demuxer.Feed(psm_h265_pcma.data(), psm_h265_pcma.size());
+
+        const auto open_au = BuildPes(0xE0, 9000, std::nullopt, {
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xEE
+        });
+        demuxer.Feed(open_au.data(), open_au.size());
+        const std::vector<uint8_t> filler(32 * 1024, 0x55);
+        const auto cont = BuildPes(0xE0, std::nullopt, std::nullopt, filler);
+        for (int i = 0; i < 520; ++i) {
+            demuxer.Feed(cont.data(), cont.size());
+        }
+        assert(demuxer.stats().buffer_overflows >= 1);
+        assert(frames.empty());
+
+        const auto rec = BuildPes(0xE0, 90000, std::nullopt,
+                                  {0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0x99});
+        demuxer.Feed(rec.data(), rec.size());
+        demuxer.Flush();
+        assert(frames.size() == 1);
+        assert(frames[0].codec == PsCodecType::H265);
+        assert(frames[0].pts_90k == 90000);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -554,6 +864,8 @@ int main() {
     TestExtra4GarbageResyncAndReset();
     TestReviewRegressions();
     TestBufferAndEsOverflow16MbResync();
+    TestV3Cycle1PsmCodecMapping();
+    TestV3Cycle3H265StreamingDemux();
     std::printf("test_ps_demuxer: ALL PASSED\n");
     return 0;
 }

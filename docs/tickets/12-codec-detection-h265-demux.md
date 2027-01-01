@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately; builds on v2 tickets 07–11)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `PsDemuxer` 正确解析 PSM `0x1B`/`0x24`/`0x90`/`0x91` 并暴露检测到的视频/音频编码；无 PSM 时视频回退 H.264（兼容 v1/FFmpeg `-f vob`），音频忽略不猜测
-- [ ] 固定十六进制单测覆盖 `h265_utils.h`：2 字节 NAL 头解析、VPS/SPS/PPS 提取、AUD(`35`) 剥离、IRAP（`16..21`）关键帧判定、4 字节大端长度前缀输出及多 slice（首片 `b2&0x80!=0`、续片 `b2&0x80==0`）不误切
-- [ ] `PsDemuxer` H.265 流式解封装覆盖：PES 粘包/跨 PES 分片、`PES_packet_length=0`、33 位 PTS/DTS 展开与回绕、16MB 缓冲上限重同步
-- [ ] `MediaSource` 支持 `VideoConfig`：H.265 必须收齐 `VPS`+`SPS`+`PPS` 且到达首个 IRAP 才 `ready_`（缺 `VPS` 不就绪）；中途参数集变更重新下发 `OnVideoConfig` 并刷新有界 1-GOP 缓存；`MediaSink::OnAudioFrame` 提供默认空实现不破坏现有单测
-- [ ] `GET /api/streams` 的 `streams[]` 新增 `video_codec` 与 `audio_codec` 字段，保留全部 v1/v2 字段与兼容行为
-- [ ] 远端（`-j1`/`-j2`）全量 CTest（含既有 28 套及新增 H.265/PSM 单测）在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过
+- [x] `PsDemuxer` 正确解析 PSM `0x1B`/`0x24`/`0x90`/`0x91` 并暴露检测到的视频/音频编码；无 PSM 时视频回退 H.264（兼容 v1/FFmpeg `-f vob`），音频忽略不猜测
+- [x] 固定十六进制单测覆盖 `h265_utils.h`：2 字节 NAL 头解析、VPS/SPS/PPS 提取、AUD(`35`) 剥离、IRAP（`16..21`）关键帧判定、4 字节大端长度前缀输出及多 slice（首片 `b2&0x80!=0`、续片 `b2&0x80==0`）不误切
+- [x] `PsDemuxer` H.265 流式解封装覆盖：PES 粘包/跨 PES 分片、`PES_packet_length=0`、33 位 PTS/DTS 展开与回绕、16MB 缓冲上限重同步
+- [x] `MediaSource` 支持 `VideoConfig`：H.265 必须收齐 `VPS`+`SPS`+`PPS` 且到达首个 IRAP 才 `ready_`（缺 `VPS` 不就绪）；中途参数集变更重新下发 `OnVideoConfig` 并刷新有界 1-GOP 缓存；`MediaSink::OnAudioFrame` 提供默认空实现不破坏现有单测
+- [x] `GET /api/streams` 的 `streams[]` 新增 `video_codec` 与 `audio_codec` 字段，保留全部 v1/v2 字段与兼容行为
+- [x] 远端（`-j1`/`-j2`）全量 CTest（含既有 28 套及新增 H.265/PSM 单测）在 Debug + ASan/UBSan 下 0 告警、0 泄漏通过

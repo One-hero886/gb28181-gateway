@@ -55,6 +55,7 @@ const char* ReasonPhraseForStatus(int status) {
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 415: return "Unsupported Media Type";
         case 431: return "Request Header Fields Too Large";
         case 502: return "Bad Gateway";
         case 503: return "Service Unavailable";
@@ -117,17 +118,39 @@ public:
     }
 
     void OnStreamReady() override {
-        if (state_ == ConnState::Closing || stream_headers_sent_) {
+        if (state_ == ConnState::Closing) {
             return;
         }
-        state_ = ConnState::Streaming;
-        stream_headers_sent_ = true;
+    }
 
-        std::vector<uint8_t> initial = StringToBytes(BuildFlvStreamResponseHeaders(chunked_));
-        const auto flv_hdr = BuildFlvHeader();
-        const auto framed_hdr = chunked_ ? WrapHttpChunk(flv_hdr) : flv_hdr;
-        initial.insert(initial.end(), framed_hdr.begin(), framed_hdr.end());
-        (void)EnqueueBytes(std::move(initial), true);
+    void OnVideoConfig(const VideoConfig& cfg) override {
+        if (state_ == ConnState::Closing) {
+            return;
+        }
+        if (cfg.video_codec != VideoCodec::H264) {
+            if (subscribed_) {
+                subscribed_ = false;
+                server_.stream_manager_.Unsubscribe(device_id_, this);
+            }
+            if (!stream_headers_sent_) {
+                SendStaticAndClose(415, "text/plain", "Unsupported Media Type\n");
+            } else {
+                server_.CloseSession(fd_);
+            }
+            return;
+        }
+        if (!stream_headers_sent_) {
+            state_ = ConnState::Streaming;
+            stream_headers_sent_ = true;
+            std::vector<uint8_t> initial = StringToBytes(BuildFlvStreamResponseHeaders(chunked_));
+            const auto flv_hdr = BuildFlvHeader();
+            const auto framed_hdr = chunked_ ? WrapHttpChunk(flv_hdr) : flv_hdr;
+            initial.insert(initial.end(), framed_hdr.begin(), framed_hdr.end());
+            if (!EnqueueBytes(std::move(initial), true)) {
+                return;
+            }
+        }
+        OnSequenceHeader(cfg.sps, cfg.pps);
     }
 
     void OnSequenceHeader(const std::vector<uint8_t>& sps,
@@ -145,7 +168,8 @@ public:
     }
 
     void OnVideoFrame(const MediaFramePtr& frame) override {
-        if (state_ == ConnState::Closing || !stream_headers_sent_ || !frame) {
+        if (state_ == ConnState::Closing || !stream_headers_sent_ || !frame ||
+            frame->codec != VideoCodec::H264) {
             return;
         }
         const auto ts = ts_normalizer_.Normalize(frame->pts_ms, frame->dts_ms);

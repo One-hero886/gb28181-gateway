@@ -1,6 +1,7 @@
 #include "demux/ps_demuxer.h"
 
 #include "demux/h264_utils.h"
+#include "demux/h265_utils.h"
 
 #include <algorithm>
 #include <utility>
@@ -32,13 +33,15 @@ inline bool IsPsStartCodeId(uint8_t id) {
     return id >= 0xB9 && id <= 0xEF;
 }
 
-inline bool IsVclNal(uint8_t nal_type) {
-    return nal_type == kH264NalNonIdr || nal_type == kH264NalIdr;
+inline bool IsVclNal(uint8_t nal_type, bool is_h265) {
+    return is_h265 ? IsH265VclNal(nal_type)
+                   : (nal_type == kH264NalNonIdr || nal_type == kH264NalIdr);
 }
 
-inline bool IsAuPrefixNal(uint8_t nal_type) {
-    return nal_type == kH264NalAud || nal_type == kH264NalSps ||
-           nal_type == kH264NalPps || nal_type == kH264NalSei;
+inline bool IsAuPrefixNal(uint8_t nal_type, bool is_h265) {
+    return is_h265 ? IsH265AuPrefixNal(nal_type)
+                   : (nal_type == kH264NalAud || nal_type == kH264NalSps ||
+                      nal_type == kH264NalPps || nal_type == kH264NalSei);
 }
 
 // Find next MPEG-PS start code (00 00 01 <0xB9..0xEF>), ignoring H.264 NALU start codes (0x00..0x7F)
@@ -53,6 +56,76 @@ size_t FindPsStartCode(const uint8_t* data, size_t size, size_t from) {
 }
 
 } // namespace
+
+PsCodecType MapPsStreamType(uint8_t stream_type) {
+    switch (stream_type) {
+        case 0x1B: return PsCodecType::H264;
+        case 0x24: return PsCodecType::H265;
+        case 0x90: return PsCodecType::G711A;
+        case 0x91: return PsCodecType::G711U;
+        default:   return PsCodecType::Unknown;
+    }
+}
+
+bool ParsePsProgramStreamMap(const uint8_t* p,
+                             size_t total_len,
+                             std::unordered_map<uint8_t, PsCodecType>& out_map) {
+    // ISO/IEC 13818-1 Table 2-35: 4B start code + 2B length + 2B flags + 2B ps_info_len + 2B es_map_len + 4B CRC32 = 16B min.
+    if (!p || total_len < 16) {
+        return false;
+    }
+    if (p[0] != 0x00 || p[1] != 0x00 || p[2] != 0x01 || p[3] != 0xBC) {
+        return false;
+    }
+    const size_t psm_end = 6u + static_cast<size_t>(ReadBe16(p + 4));
+    if (psm_end != total_len) {
+        return false;
+    }
+    const size_t body_end = psm_end - 4u; // Reserve mandatory 4-byte CRC_32
+
+    size_t offset = 8;
+    if (body_end - offset < 2) {
+        return false;
+    }
+    const uint16_t ps_info_len = ReadBe16(p + offset);
+    offset += 2;
+    if (static_cast<size_t>(ps_info_len) > body_end - offset) {
+        return false;
+    }
+    offset += static_cast<size_t>(ps_info_len);
+    if (body_end - offset < 2) {
+        return false;
+    }
+
+    const uint16_t es_map_len = ReadBe16(p + offset);
+    offset += 2;
+    if (static_cast<size_t>(es_map_len) > body_end - offset) {
+        return false;
+    }
+    const size_t es_map_end = offset + static_cast<size_t>(es_map_len);
+
+    std::vector<std::pair<uint8_t, PsCodecType>> parsed;
+    while (offset < es_map_end) {
+        if (es_map_end - offset < 4) {
+            return false;
+        }
+        const uint8_t stream_type = p[offset];
+        const uint8_t es_id = p[offset + 1];
+        const uint16_t es_info_len = ReadBe16(p + offset + 2);
+        offset += 4;
+        if (static_cast<size_t>(es_info_len) > es_map_end - offset) {
+            return false;
+        }
+        offset += static_cast<size_t>(es_info_len);
+        parsed.emplace_back(es_id, MapPsStreamType(stream_type));
+    }
+
+    out_map.clear();
+    for (const auto& entry : parsed) {
+        out_map[entry.first] = entry.second;
+    }
+    return true;
+}
 
 PsDemuxer::PsDemuxer(VideoFrameCallback cb) : on_video_frame_(std::move(cb)) {}
 
@@ -86,7 +159,7 @@ void PsDemuxer::Feed(const uint8_t* data, size_t len) {
     }
     buffer_.insert(buffer_.end(), data, data + len);
 
-    const size_t prev_es_size = es_buf_.size();
+    const uint64_t prev_es_end = es_base_offset_ + es_buf_.size();
     const size_t consumed = ParseBuffer(/*flush_all=*/false);
     if (consumed > 0) {
         buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(consumed));
@@ -100,7 +173,7 @@ void PsDemuxer::Feed(const uint8_t* data, size_t len) {
         zero_len_pes_scan_pos_ = 0;
     }
 
-    if (es_buf_.size() != prev_es_size) {
+    if (es_base_offset_ + es_buf_.size() != prev_es_end) {
         ExtractAccessUnits(/*flush_all=*/false);
     }
 }
@@ -122,6 +195,7 @@ void PsDemuxer::Reset() {
     zero_len_pes_scan_pos_ = 0;
     stream_map_.clear();
     active_video_stream_id_.reset();
+    active_video_codec_ = PsCodecType::H264;
     stats_ = PsDemuxStats{};
     ClearEsState(/*keep_tail_for_resync=*/false);
     es_base_offset_ = 0;
@@ -267,42 +341,42 @@ size_t PsDemuxer::ParseBuffer(bool flush_all) {
 }
 
 bool PsDemuxer::ParsePsm(const uint8_t* p, size_t total_len) {
-    if (total_len < 12) {
-        return false;
-    }
-    size_t offset = 8;
-    const uint16_t ps_info_len = ReadBe16(p + offset);
-    offset += 2 + static_cast<size_t>(ps_info_len);
-    if (offset + 2 > total_len) {
-        return false;
-    }
+    return ParsePsProgramStreamMap(p, total_len, stream_map_);
+}
 
-    const uint16_t es_map_len = ReadBe16(p + offset);
-    offset += 2;
-    const size_t es_map_end = offset + static_cast<size_t>(es_map_len);
-    if (es_map_end > total_len) {
-        return false;
-    }
-
-    while (offset + 4 <= es_map_end) {
-        const uint8_t stream_type = p[offset];
-        const uint8_t es_id = p[offset + 1];
-        const uint16_t es_info_len = ReadBe16(p + offset + 2);
-        if (offset + 4 + static_cast<size_t>(es_info_len) > es_map_end) {
-            break;
+PsCodecType PsDemuxer::detected_video_codec() const {
+    if (active_video_stream_id_.has_value()) {
+        const auto it = stream_map_.find(*active_video_stream_id_);
+        if (it != stream_map_.end()) {
+            return it->second;
         }
-        offset += 4 + static_cast<size_t>(es_info_len);
-
-        PsCodecType codec = PsCodecType::Unknown;
-        switch (stream_type) {
-            case 0x1B: codec = PsCodecType::H264;  break;
-            case 0x24: codec = PsCodecType::H265;  break;
-            case 0x90: codec = PsCodecType::G711A; break;
-            default:   break;
-        }
-        stream_map_[es_id] = codec;
+        return PsCodecType::H264;
     }
-    return true;
+    uint8_t best_id = 0xFF;
+    PsCodecType best = PsCodecType::Unknown;
+    for (const auto& kv : stream_map_) {
+        if (kv.first >= 0xE0 && kv.first <= 0xEF &&
+            (kv.second == PsCodecType::H264 || kv.second == PsCodecType::H265) &&
+            kv.first < best_id) {
+            best_id = kv.first;
+            best = kv.second;
+        }
+    }
+    return best;
+}
+
+PsCodecType PsDemuxer::detected_audio_codec() const {
+    uint8_t best_id = 0xFF;
+    PsCodecType best = PsCodecType::Unknown;
+    for (const auto& kv : stream_map_) {
+        if (kv.first >= 0xC0 && kv.first <= 0xDF &&
+            (kv.second == PsCodecType::G711A || kv.second == PsCodecType::G711U) &&
+            kv.first < best_id) {
+            best_id = kv.first;
+            best = kv.second;
+        }
+    }
+    return best;
 }
 
 int64_t PsDemuxer::UnwrapTimestamp33(int64_t raw_dts_33) {
@@ -321,11 +395,15 @@ bool PsDemuxer::ParseVideoPes(uint8_t stream_id, const uint8_t* p, size_t total_
         return false;
     }
 
-    // v1 is H.264 single-video-track: ignore streams declared non-H.264 in PSM or secondary video tracks
+    // Single-video-track demux: accept H.264/H.265 (no PSM falls back to H.264 for v1 compat).
     const auto it = stream_map_.find(stream_id);
-    if (it != stream_map_.end() && it->second != PsCodecType::H264) {
-        stats_.ignored_non_h264_pes++;
-        return false;
+    PsCodecType stream_codec = PsCodecType::H264;
+    if (it != stream_map_.end()) {
+        if (it->second != PsCodecType::H264 && it->second != PsCodecType::H265) {
+            stats_.ignored_non_h264_pes++;
+            return false;
+        }
+        stream_codec = it->second;
     }
     if (active_video_stream_id_.has_value() && *active_video_stream_id_ != stream_id) {
         stats_.ignored_non_h264_pes++;
@@ -339,7 +417,11 @@ bool PsDemuxer::ParseVideoPes(uint8_t stream_id, const uint8_t* p, size_t total_
         return false;
     }
 
+    if (active_video_stream_id_.has_value() && active_video_codec_ != stream_codec) {
+        ClearEsState(/*keep_tail_for_resync=*/false);
+    }
     active_video_stream_id_ = stream_id;
+    active_video_codec_ = stream_codec;
     stats_.video_pes_packets++;
 
     const uint8_t* payload = p + payload_offset;
@@ -374,12 +456,14 @@ bool PsDemuxer::ParseVideoPes(uint8_t stream_id, const uint8_t* p, size_t total_
 void PsDemuxer::ScanNewNalus() {
     const uint8_t* data = es_buf_.data();
     const size_t size = es_buf_.size();
+    const bool is_h265 = (active_video_codec_ == PsCodecType::H265);
+    const size_t nal_hdr_bytes = is_h265 ? 2u : 1u;
 
     if (!es_nalus_.empty()) {
         auto& last = es_nalus_.back();
-        if (!last.first_mb_checked && IsVclNal(last.nal_type) &&
-            last.sc_pos + last.sc_len + 1 < size) {
-            last.first_mb_zero = ((data[last.sc_pos + last.sc_len + 1] & 0x80) != 0);
+        if (!last.first_mb_checked && IsVclNal(last.nal_type, is_h265) &&
+            last.sc_pos + last.sc_len + nal_hdr_bytes < size) {
+            last.first_mb_zero = ((data[last.sc_pos + last.sc_len + nal_hdr_bytes] & 0x80u) != 0);
             last.first_mb_checked = true;
         }
     }
@@ -389,30 +473,33 @@ void PsDemuxer::ScanNewNalus() {
         size_t sc_len = 0;
         if (data[i] == 0x00 && data[i + 1] == 0x00) {
             if (data[i + 2] == 0x00) {
-                if (i + 4 >= size) {
-                    break; // Might be partial 4-byte start code 00 00 00 [01 <nal>]
+                if (i + 3 + nal_hdr_bytes >= size) {
+                    break; // Might be partial 4-byte start code 00 00 00 [01 <nal_hdr>]
                 }
                 if (data[i + 3] == 0x01) {
                     sc_len = 4;
                 }
             } else if (data[i + 2] == 0x01) {
-                if (i + 3 >= size) {
-                    break; // Waiting for NALU header byte
+                if (i + 2 + nal_hdr_bytes >= size) {
+                    break; // Waiting for full NALU header bytes
                 }
                 sc_len = 3;
             }
         }
 
         if (sc_len > 0) {
-            const uint8_t nal_type = static_cast<uint8_t>(data[i + sc_len] & 0x1F);
-            // Advance by sc_len (not sc_len+1) so back-to-back start codes (00 00 00 01 00 00 01 65) never skip the next NALU
-            if (nal_type != 0) {
+            const uint8_t nal_type = is_h265 ? H265NalType(data[i + sc_len])
+                                             : static_cast<uint8_t>(data[i + sc_len] & 0x1Fu);
+            // H.265 TRAIL_N has nal_type == 0 and is valid (temporal_id_plus1 in byte 1 is always >= 1);
+            // rejecting byte1&0x07 == 0 also skips back-to-back start codes (00 00 00 01 00 00 01 ...).
+            const bool valid_nal = is_h265 ? ((data[i + sc_len + 1] & 0x07u) != 0) : (nal_type != 0);
+            if (valid_nal) {
                 NaluPos np;
                 np.sc_pos = i;
                 np.sc_len = sc_len;
                 np.nal_type = nal_type;
-                if (IsVclNal(nal_type) && (i + sc_len + 1 < size)) {
-                    np.first_mb_zero = ((data[i + sc_len + 1] & 0x80) != 0);
+                if (IsVclNal(nal_type, is_h265) && (i + sc_len + nal_hdr_bytes < size)) {
+                    np.first_mb_zero = ((data[i + sc_len + nal_hdr_bytes] & 0x80u) != 0);
                     np.first_mb_checked = true;
                 }
                 es_nalus_.push_back(np);
@@ -426,16 +513,17 @@ void PsDemuxer::ScanNewNalus() {
 }
 
 void PsDemuxer::ScanNewAuBoundaries(bool flush_all) {
+    const bool is_h265 = (active_video_codec_ == PsCodecType::H265);
     while (au_scan_idx_ < es_nalus_.size()) {
         const auto& n = es_nalus_[au_scan_idx_];
-        const bool is_vcl = IsVclNal(n.nal_type);
+        const bool is_vcl = IsVclNal(n.nal_type, is_h265);
         if (is_vcl && !n.first_mb_checked && !flush_all) {
-            break; // Wait for the slice header byte to know whether first_mb_in_slice == 0
+            break; // Wait for the slice header byte to know whether first_mb / first_slice == 1
         }
 
         if (au_starts_.empty()) {
             au_starts_.push_back(AuStart{n.sc_pos, n.sc_len, au_scan_idx_});
-        } else if (seen_vcl_ && (IsAuPrefixNal(n.nal_type) || (is_vcl && n.first_mb_zero))) {
+        } else if (seen_vcl_ && (IsAuPrefixNal(n.nal_type, is_h265) || (is_vcl && n.first_mb_zero))) {
             au_starts_.push_back(AuStart{n.sc_pos, n.sc_len, au_scan_idx_});
             seen_vcl_ = false;
         }
@@ -453,6 +541,7 @@ void PsDemuxer::ExtractAccessUnits(bool flush_all) {
     }
     ScanNewAuBoundaries(flush_all);
 
+    const bool is_h265 = (active_video_codec_ == PsCodecType::H265);
     const size_t emit_count =
         flush_all ? au_starts_.size() : (au_starts_.size() > 1 ? au_starts_.size() - 1 : 0);
 
@@ -469,8 +558,9 @@ void PsDemuxer::ExtractAccessUnits(bool flush_all) {
             uint64_t au_match_limit = au_nal_pos;
             const size_t nalu_end = (k + 1 < au_starts_.size()) ? au_starts_[k + 1].nalu_idx : es_nalus_.size();
             for (size_t ni = au_starts_[k].nalu_idx; ni < nalu_end; ++ni) {
-                if (IsVclNal(es_nalus_[ni].nal_type)) {
-                    au_match_limit = es_base_offset_ + es_nalus_[ni].sc_pos + es_nalus_[ni].sc_len;
+                if (IsVclNal(es_nalus_[ni].nal_type, is_h265)) {
+                    au_match_limit = es_base_offset_ + es_nalus_[ni].sc_pos + es_nalus_[ni].sc_len +
+                                     (is_h265 ? 1u : 0u);
                     break;
                 }
             }
@@ -494,6 +584,7 @@ void PsDemuxer::ExtractAccessUnits(bool flush_all) {
             has_emitted_frame_ = true;
 
             PsVideoFrame frame;
+            frame.codec = active_video_codec_;
             frame.pts_90k = pts_90k;
             frame.dts_90k = dts_90k;
             frame.pts_ms = pts_90k / 90;

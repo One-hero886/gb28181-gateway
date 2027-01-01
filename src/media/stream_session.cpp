@@ -28,6 +28,22 @@ struct DestroyGuard {
     }
 };
 
+VideoCodec MapPsVideoCodec(PsCodecType codec) {
+    switch (codec) {
+        case PsCodecType::H264: return VideoCodec::H264;
+        case PsCodecType::H265: return VideoCodec::H265;
+        default:                return VideoCodec::Unknown;
+    }
+}
+
+AudioCodec MapPsAudioCodec(PsCodecType codec) {
+    switch (codec) {
+        case PsCodecType::G711A: return AudioCodec::G711A;
+        case PsCodecType::G711U: return AudioCodec::G711U;
+        default:                 return AudioCodec::None;
+    }
+}
+
 } // namespace
 
 const char* StreamStateName(StreamState state) {
@@ -229,6 +245,14 @@ StreamStatsSnapshot StreamSession::Stats() const {
     snap.channel_id = channel_id_;
     snap.state = StreamStateName(state_);
     snap.transport = RtpTransportModeName(transport_mode_);
+    const VideoCodec vc = (media_source_.video_codec() != VideoCodec::Unknown)
+                              ? media_source_.video_codec()
+                              : MapPsVideoCodec(ps_demuxer_.detected_video_codec());
+    const AudioCodec ac = (media_source_.audio_codec() != AudioCodec::None)
+                              ? media_source_.audio_codec()
+                              : MapPsAudioCodec(ps_demuxer_.detected_audio_codec());
+    snap.video_codec = VideoCodecName(vc);
+    snap.audio_codec = AudioCodecName(ac);
     snap.rtp_port = rtp_port_;
     snap.ssrc = ssrc_;
     snap.sinks = media_source_.sink_count();
@@ -269,12 +293,16 @@ void StreamSession::OnPsVideoFrame(const PsVideoFrame& frame) {
     }
 
     DestroyGuard guard(destroyed_flag_);
+    media_source_.SetAudioCodec(MapPsAudioCodec(ps_demuxer_.detected_audio_codec()));
+    const VideoCodec frame_codec =
+        (frame.codec == PsCodecType::H265) ? VideoCodec::H265 : VideoCodec::H264;
     media_source_.PushAnnexBFrame(frame.pts_ms,
                                   frame.dts_ms,
                                   frame.annexb_data.data(),
                                   frame.annexb_data.size(),
                                   frame.pts_90k,
-                                  frame.dts_90k);
+                                  frame.dts_90k,
+                                  frame_codec);
     if (guard.destroyed) return;
 
     if (state_ == StreamState::Streaming && media_source_.sink_count() == 0) {

@@ -30,13 +30,16 @@ public:
     void AddSink(MediaSink* sink);
     void RemoveSink(MediaSink* sink);
 
-    // Converts Annex-B AU to immutable AVCC MediaFrame, updates SPS/PPS & bounded GOP, fans out.
+    // Converts Annex-B AU (H.264 or H.265) to immutable length-prefixed MediaFrame, updates config & GOP, fans out.
     void PushAnnexBFrame(int64_t pts_ms,
                          int64_t dts_ms,
                          const uint8_t* data,
                          size_t len,
                          std::optional<int64_t> pts_90k = std::nullopt,
-                         std::optional<int64_t> dts_90k = std::nullopt);
+                         std::optional<int64_t> dts_90k = std::nullopt,
+                         VideoCodec codec = VideoCodec::H264);
+
+    void SetAudioCodec(AudioCodec codec);
 
     // Notifies all registered sinks and clears sink list safely (re-entrancy safe).
     void NotifyError(int http_status, const char* reason);
@@ -48,6 +51,10 @@ public:
     uint64_t dropped_pre_idr_frames() const { return dropped_pre_idr_frames_; }
     uint64_t gop_truncated_frames() const { return gop_truncated_frames_; }
     uint64_t total_frames() const { return total_frames_; }
+    VideoCodec video_codec() const { return video_codec_; }
+    AudioCodec audio_codec() const { return audio_codec_; }
+    VideoConfig video_config() const;
+    const std::vector<uint8_t>& vps() const { return vps_; }
     const std::vector<uint8_t>& sps() const { return sps_; }
     const std::vector<uint8_t>& pps() const { return pps_; }
 
@@ -65,6 +72,9 @@ private:
     ReadyCallback on_ready_;
     bool ready_{false};
     bool gop_capped_{false};
+    VideoCodec video_codec_{VideoCodec::Unknown};
+    AudioCodec audio_codec_{AudioCodec::None};
+    std::vector<uint8_t> vps_;
     std::vector<uint8_t> sps_;
     std::vector<uint8_t> pps_;
     std::vector<MediaFramePtr> gop_frames_;
