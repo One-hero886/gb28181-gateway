@@ -1,0 +1,33 @@
+[Unit]
+Description=GB/T 28181 Demo Stream Simulator (Demo Only)
+After=gb28181-gateway.service
+Wants=gb28181-gateway.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gb28181-gateway
+# Put SIM_DEVICE_ID / SIM_PASSWORD / SIM_PS_FILE / SIM_CHANNELS in /etc/gb28181-gateway/simulator.env (chmod 600).
+# Demo/local use only: do not pass plaintext SIP passwords on CLI in production environments.
+EnvironmentFile=/etc/gb28181-gateway/simulator.env
+ExecStart=/opt/gb28181-gateway/build-release/gb_simulator \
+    --server-ip 127.0.0.1 \
+    --server-port 5060 \
+    --device-id ${SIM_DEVICE_ID} \
+    --password ${SIM_PASSWORD} \
+    --ps-file ${SIM_PS_FILE} \
+    --fps 25 \
+    --start-seq 65520 \
+    --reorder 0 \
+    --loss 0 \
+    --seed 42 \
+    --keepalive-ms 30000 \
+    --channels ${SIM_CHANNELS}
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

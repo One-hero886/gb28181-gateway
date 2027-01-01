@@ -1,5 +1,7 @@
 # gb28181-gateway (v3)
 
+[![CI](https://github.com/One-hero886/gb28181-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/One-hero886/gb28181-gateway/actions/workflows/ci.yml)
+
 轻量级 Linux **C++17**、**零第三方库依赖** 的 GB/T 28181 流媒体网关：在 v2 的 SIP 注册鉴权、心跳保活、Catalog 多通道、按需 `INVITE` / 空闲 `BYE`、每流独占动态偶数端口池（UDP / TCP Passive RFC 4571）、16 位回绕乱序重排与流式 PS 解封装基础上，v3 新增 **H.265（HEVC）双编码接入**（PSM 编码识别 + RFC 7798 RTSP 输出）、**G.711A/U 音频解包与 RTSP 双轨**（含 28 字节 RTCP Sender Report 音画同步）；HTTP-FLV 对 H.265 流明确回 `415` 并提示改用 RTSP，对 H.264+G.711 流默认纯视频、支持 `?audio=1` 可选透传 FLV G.711 音频 Tag。媒体仍经零拷贝共享 `MediaSource` + 1-GOP 秒开缓存实时分发到 **HTTP-FLV (Chunked)**（浏览器 `flv.js` / `ffplay`）与 **RTSP** 客户端。
 
 > **v3 验收状态**：远端（阿里云 ECS，ASan/UBSan，显式 `-j2`）全量 CTest（31/31）与 `scripts/e2e_v3_verify.sh --with-regression`（含 v1 `e2e_verify.sh`、v2 `e2e_v2_verify.sh` 与 v3 全链路）已全部通过。
@@ -274,3 +276,41 @@ BUILD_DIR=/path/to/build bash scripts/e2e_v3_verify.sh
 - **首帧延迟（10 次采样中位数）**：
   - 冷启动（含 `INVITE/200/ACK` + 首帧出图）：**`44.14 ms`**（范围 `43.97–44.34 ms`）
   - 中途 1-GOP 秒开：**`1.70 ms`**（范围 `1.12–2.63 ms`）
+
+---
+
+## 7. 生产部署与内核调优
+
+- **systemd 服务单元**：
+  - 网关服务：[deploy/gb28181-gateway.service](deploy/gb28181-gateway.service)（`Restart=on-failure`、`KillSignal=SIGINT` 优雅停机、`LimitNOFILE=65536`）
+  - 演示模拟器（仅演示用）：[deploy/gb-simulator.service](deploy/gb-simulator.service)（通过 `chmod 600` 的 `EnvironmentFile` 传参）
+- **内核网络调优**：[deploy/sysctl-tuning.md](deploy/sysctl-tuning.md)（`rmem_max`/`wmem_max` 从默认 `208 KiB` 调至 `16 MiB` 的依据、UDP GOP 突发丢包教训与生效/回滚命令）
+
+### systemd 安装步骤
+
+```bash
+# 1. 部署 Release 二进制、前端播放页（web/index.html）与受保护配置文件（chmod 600）
+sudo mkdir -p /opt/gb28181-gateway /etc/gb28181-gateway
+sudo cp -r build-release web /opt/gb28181-gateway/
+sudo cp gateway.toml /etc/gb28181-gateway/gateway.toml
+sudo chmod 600 /etc/gb28181-gateway/gateway.toml
+
+# 2. 安装并启用网关服务
+sudo cp deploy/gb28181-gateway.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gb28181-gateway
+sudo systemctl status gb28181-gateway
+journalctl -u gb28181-gateway -f
+
+# 3.（可选，仅演示环境）配置并启用模拟推流器
+sudo tee /etc/gb28181-gateway/simulator.env >/dev/null <<'EOF'
+SIM_DEVICE_ID=34020000001320000001
+SIM_PASSWORD=change-me
+SIM_PS_FILE=/opt/gb28181-gateway/test_v3_h264_pcma.ps
+SIM_CHANNELS=2
+EOF
+sudo chmod 600 /etc/gb28181-gateway/simulator.env
+sudo cp deploy/gb-simulator.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gb-simulator
+```

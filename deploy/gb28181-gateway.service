@@ -1,0 +1,24 @@
+[Unit]
+Description=GB/T 28181 Media Gateway (HTTP-FLV / RTSP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gb28181-gateway
+ExecStart=/opt/gb28181-gateway/build-release/gb28181_gateway -c /etc/gb28181-gateway/gateway.toml
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=15
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+# Optional non-root hardening (uncomment after creating user & chowning config):
+# User=gb28181
+# Group=gb28181
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

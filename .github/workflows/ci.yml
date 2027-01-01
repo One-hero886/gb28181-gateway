@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache CMake build directory
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-cmake-asan-${{ hashFiles('CMakeLists.txt') }}-${{ hashFiles('src/**', 'tools/**', 'tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cmake-asan-${{ hashFiles('CMakeLists.txt') }}-
+
+      - name: Configure (Debug + ASan/UBSan)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON
+
+      - name: Build (-j2)
+        run: cmake --build build -j2
+
+      - name: Run CTest (31 suites, ASan/UBSan)
+        run: ctest --test-dir build --output-on-failure -j2
