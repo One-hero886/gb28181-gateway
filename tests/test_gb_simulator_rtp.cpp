@@ -193,6 +193,45 @@ int main() {
         std::vector<uint8_t> pack3 = pack1;
         gb28181::OffsetPsPackPesTimestamps(pack3, 7200); // DTS = 52200
         assert(gb28181::ComputePsLoopDuration90k({pack1, pack2, pack3}, 1500) == 10800);
+
+        // 5d. Audio PES (0xC0, PTS-only) in the same pack is offset in lock-step with
+        // video PES: constant video->audio PTS delta across the offset.
+        {
+            std::vector<uint8_t> av_pack = {
+                0x00, 0x00, 0x01, 0xE0, 0x00, 0x13, 0x80, 0xC0, 0x0A,
+                0x31, 0x00, 0x03, 0x97, 0xD1, // video PTS = 52200
+                0x11, 0x00, 0x03, 0x5F, 0x91, // video DTS = 45000
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+                0x00, 0x00, 0x01, 0xC0, 0x00, 0x0A, 0x80, 0x80, 0x05,
+                0x21, 0x00, 0x03, 0x64, 0x41, // audio PTS = 45600
+                0x11, 0x22
+            };
+            const int64_t av_delta_before = decode_ts(&av_pack[34]) - decode_ts(&av_pack[9]);
+            gb28181::OffsetPsPackPesTimestamps(av_pack, 900000);
+            assert(decode_ts(&av_pack[9]) == 952200);  // video PTS = 52200 + 900000
+            assert(decode_ts(&av_pack[14]) == 945000); // video DTS = 45000 + 900000
+            assert(decode_ts(&av_pack[34]) == 945600); // audio PTS = 45600 + 900000
+            assert(decode_ts(&av_pack[34]) - decode_ts(&av_pack[9]) == av_delta_before);
+        }
+
+        // 5e. Audio and video wrap 2^33 together: constant A/V delta preserved across
+        // the wrap, so looped playback stays A/V synced near the 33-bit boundary.
+        {
+            std::vector<uint8_t> av_wrap = {
+                0x00, 0x00, 0x01, 0xE0, 0x00, 0x0E, 0x80, 0x80, 0x05,
+                0x2F, 0xFF, 0xFF, 0xFF, 0xFF, // video PTS = 2^33 - 1
+                0x00, 0x00, 0x00, 0x01, 0x41, 0x9A,
+                0x00, 0x00, 0x01, 0xC0, 0x00, 0x0A, 0x80, 0x80, 0x05,
+                0x2F, 0xFF, 0xFF, 0xFF, 0xFD, // audio PTS = 2^33 - 2
+                0x33, 0x44
+            };
+            assert(decode_ts(&av_wrap[9]) == kMod33 - 1);
+            assert(decode_ts(&av_wrap[29]) == kMod33 - 2);
+            gb28181::OffsetPsPackPesTimestamps(av_wrap, 3600);
+            assert(decode_ts(&av_wrap[9]) == 3599);  // (2^33 - 1 + 3600) mod 2^33
+            assert(decode_ts(&av_wrap[29]) == 3598); // (2^33 - 2 + 3600) mod 2^33
+            assert(decode_ts(&av_wrap[29]) - decode_ts(&av_wrap[9]) == -1);
+        }
     }
 
     std::cout << "test_gb_simulator_rtp PASSED\n";

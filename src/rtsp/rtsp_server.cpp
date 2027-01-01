@@ -462,16 +462,15 @@ private:
         if (state_ != ConnState::Playing || !has_sr_anchor_) {
             return;
         }
-        // Sample NTP wallclock and monotonic clock once so both tracks share an identical SR mapping.
-        const uint64_t now_wall_us = NowWallclockUs();
+        // Sample monotonic clock once so both tracks derive an identical linear (NTP, RTP) mapping.
         const uint64_t now_mono_us = NowMonotonicUs();
         if (video_setup_ && video_sr_sent_) {
-            if (!SendTrackRtcpSr(/*is_audio=*/false, now_wall_us, now_mono_us)) {
+            if (!SendTrackRtcpSr(/*is_audio=*/false, now_mono_us)) {
                 return;
             }
         }
         if (audio_setup_ && audio_sr_sent_) {
-            (void)SendTrackRtcpSr(/*is_audio=*/true, now_wall_us, now_mono_us);
+            (void)SendTrackRtcpSr(/*is_audio=*/true, now_mono_us);
         }
     }
 
@@ -906,9 +905,14 @@ private:
                         waiting_for_idr_ = true;
                     } else {
                         waiting_for_idr_ = false;
-                        for (size_t i = 0; i < gop.size(); ++i) {
-                            const bool is_last_cached = (i + 1 == gop.size());
-                            if (!SendFrame(*gop[i], /*allow_initial_sr=*/is_last_cached)) {
+                        // Anchor SR clock once to gop.back() and emit initial RTCP SRs for all configured tracks
+                        // BEFORE the first RTP packet so clients never see RTP ahead of the initial SR mapping.
+                        AnchorSrClock(gop.back()->pts_90k);
+                        if (!EnsureInitialRtcpSrs()) {
+                            return false;
+                        }
+                        for (const auto& f : gop) {
+                            if (!SendFrame(*f)) {
                                 return false; // Slow-client disconnect destroyed this session.
                             }
                         }
@@ -941,7 +945,17 @@ private:
         return BeginCloseAfterFlush();
     }
 
-    bool SendTrackRtcpSr(bool is_audio, uint64_t now_wall_us, uint64_t now_mono_us) {
+    void AnchorSrClock(int64_t pts_90k) {
+        if (has_sr_anchor_) {
+            return;
+        }
+        has_sr_anchor_ = true;
+        sr_anchor_wall_us_ = NowWallclockUs();
+        sr_anchor_mono_us_ = NowMonotonicUs();
+        sr_anchor_pts_90k_ = pts_90k;
+    }
+
+    bool SendTrackRtcpSr(bool is_audio, uint64_t now_mono_us) {
         if (state_ != ConnState::Playing || !has_sr_anchor_) {
             return state_ != ConnState::Closing;
         }
@@ -953,7 +967,7 @@ private:
         const int64_t cur_pts_90k = sr_anchor_pts_90k_ + elapsed_90k;
 
         RtcpSrParams params;
-        params.wallclock_us = now_wall_us;
+        params.wallclock_us = sr_anchor_wall_us_ + elapsed_us;
         if (is_audio) {
             if (!audio_setup_ || !g711_packetizer_) {
                 return true;
@@ -995,18 +1009,44 @@ private:
         return true;
     }
 
+    bool EnsureInitialRtcpSrs() {
+        if (!has_sr_anchor_) {
+            return state_ != ConnState::Closing;
+        }
+        const bool need_v = video_setup_ && !video_sr_sent_;
+        const bool need_a = audio_setup_ && !audio_sr_sent_;
+        if (!need_v && !need_a) {
+            return true;
+        }
+        const uint64_t now_mono_us = NowMonotonicUs();
+        if (need_v) {
+            video_sr_sent_ = true;
+            if (!SendTrackRtcpSr(/*is_audio=*/false, now_mono_us)) {
+                return false;
+            }
+        }
+        if (need_a) {
+            audio_sr_sent_ = true;
+            if (!SendTrackRtcpSr(/*is_audio=*/true, now_mono_us)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Returns false if this session was closed/destroyed (e.g. slow-client disconnect).
-    bool SendFrame(const MediaFrame& frame, bool allow_initial_sr = true) {
+    bool SendFrame(const MediaFrame& frame) {
         if (state_ != ConnState::Playing || !video_setup_ ||
             (!h264_packetizer_ && !h265_packetizer_)) {
             return state_ != ConnState::Closing;
         }
 
-        // Refresh monotonic anchor on every emitted video frame so SR never drifts or locks to stale gop[0].
-        const uint64_t now_mono_us = NowMonotonicUs();
-        has_sr_anchor_ = true;
-        sr_anchor_mono_us_ = now_mono_us;
-        sr_anchor_pts_90k_ = frame.pts_90k;
+        // Anchor SR clock once (never re-anchor on oscillating B/P-frame PTS) so periodic SRs stay
+        // strictly linear and never shift FFmpeg's RTP->PTS mapping backwards.
+        AnchorSrClock(frame.pts_90k);
+        if (!EnsureInitialRtcpSrs()) {
+            return false;
+        }
 
         bool slow_overflow = false;
         auto emit_rtp = [this, &slow_overflow](const uint8_t* rtp_data, size_t rtp_len) -> bool {
@@ -1053,12 +1093,6 @@ private:
             server_.CloseSession(fd_, RtspServer::CloseReason::SlowClient);
             return false;
         }
-        if (allow_initial_sr && !video_sr_sent_ && video_packets_sent_ > 0) {
-            video_sr_sent_ = true;
-            if (!SendTrackRtcpSr(/*is_audio=*/false, NowWallclockUs(), now_mono_us)) {
-                return false;
-            }
-        }
         return true;
     }
 
@@ -1066,11 +1100,9 @@ private:
         if (state_ != ConnState::Playing || !audio_setup_ || !g711_packetizer_) {
             return state_ != ConnState::Closing;
         }
-        const uint64_t now_mono_us = NowMonotonicUs();
-        if (!has_sr_anchor_ || !video_setup_) {
-            has_sr_anchor_ = true;
-            sr_anchor_mono_us_ = now_mono_us;
-            sr_anchor_pts_90k_ = frame.pts_90k;
+        AnchorSrClock(frame.pts_90k);
+        if (!EnsureInitialRtcpSrs()) {
+            return false;
         }
 
         bool slow_overflow = false;
@@ -1106,12 +1138,6 @@ private:
         if (slow_overflow) {
             server_.CloseSession(fd_, RtspServer::CloseReason::SlowClient);
             return false;
-        }
-        if (!audio_sr_sent_ && g711_packetizer_->packets_sent() > 0) {
-            audio_sr_sent_ = true;
-            if (!SendTrackRtcpSr(/*is_audio=*/true, NowWallclockUs(), now_mono_us)) {
-                return false;
-            }
         }
         return true;
     }
@@ -1224,6 +1250,7 @@ private:
     bool audio_sr_sent_{false};
 
     bool has_sr_anchor_{false};
+    uint64_t sr_anchor_wall_us_{0};
     uint64_t sr_anchor_mono_us_{0};
     int64_t sr_anchor_pts_90k_{0};
     TimerId rtcp_sr_timer_id_{0};

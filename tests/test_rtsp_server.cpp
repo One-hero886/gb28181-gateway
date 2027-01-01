@@ -2879,8 +2879,9 @@ void TestRtspDualTrackAudioAndPeriodicRtcpSr() {
                         // Send a live IRAP so UDP client exits waiting_for_idr_
                         gb28181_test::AppendBytes(
                             ps, gb28181_test::BuildPes(0xE0, vpts, vpts, MakeAnnexB({kIdr})));
+                        // Simulate B-frame reordering: P-frame PTS jumps +18000 (+200ms) ahead of DTS.
                         gb28181_test::AppendBytes(
-                            ps, gb28181_test::BuildPes(0xE0, vpts + 3600, vpts + 3600, MakeAnnexB({kTrail})));
+                            ps, gb28181_test::BuildPes(0xE0, vpts + 18000, vpts + 3600, MakeAnnexB({kTrail})));
                     } else {
                         gb28181_test::AppendBytes(
                             ps, gb28181_test::BuildPes(0xE0, vpts + 3600, vpts + 3600, MakeAnnexB({kTrail})));
@@ -2933,26 +2934,36 @@ void TestRtspDualTrackAudioAndPeriodicRtcpSr() {
             EXPECT_TRUE(tcp_parsed.responses[5].find("RTSP/1.0 200 OK\r\n") == 0);
         }
 
-        // Verify TCP interleaved channels: $0 video PT=96, $1 video SR (>=2), $2 audio PT=8 160B, $3 audio SR (>=2)
+        // Verify TCP interleaved channels: $0 video PT=96, $1 video SR (>=2), $2 audio PT=8 160B, $3 audio SR (>=2),
+        // AND initial $1/$3 RTCP SRs precede the first $0/$2 RTP packets, AND periodic SRs remain linear
+        // (immune to +200ms B/P-frame PTS reordering).
         size_t tcp_v_rtp = 0, tcp_v_sr = 0, tcp_a_rtp = 0, tcp_a_sr = 0;
+        size_t first_v_rtp_idx = SIZE_MAX, first_v_sr_idx = SIZE_MAX;
+        size_t first_a_rtp_idx = SIZE_MAX, first_a_sr_idx = SIZE_MAX;
+        std::vector<std::vector<uint8_t>> tcp_v_srs;
         uint32_t prev_a_ts = 0;
         bool has_prev_a_ts = false;
         bool saw_a_step_160 = false;
-        for (const auto& item : tcp_parsed.interleaved) {
+        for (size_t idx = 0; idx < tcp_parsed.interleaved.size(); ++idx) {
+            const auto& item = tcp_parsed.interleaved[idx];
             if (item.first == 0) {
                 gb28181::RtpPacketView v;
                 if (gb28181::ParseRtpPacket(item.second.data(), item.second.size(), v) &&
                     v.payload_type == 96u) {
+                    if (first_v_rtp_idx == SIZE_MAX) first_v_rtp_idx = idx;
                     ++tcp_v_rtp;
                 }
             } else if (item.first == 1) {
                 if (item.second.size() == 28u && item.second[0] == 0x80u && item.second[1] == 0xC8u) {
+                    if (first_v_sr_idx == SIZE_MAX) first_v_sr_idx = idx;
+                    tcp_v_srs.push_back(item.second);
                     ++tcp_v_sr;
                 }
             } else if (item.first == 2) {
                 gb28181::RtpPacketView a;
                 if (gb28181::ParseRtpPacket(item.second.data(), item.second.size(), a) &&
                     a.payload_type == 8u && a.payload_len == 160u) {
+                    if (first_a_rtp_idx == SIZE_MAX) first_a_rtp_idx = idx;
                     ++tcp_a_rtp;
                     if (has_prev_a_ts && a.timestamp - prev_a_ts == 160u) {
                         saw_a_step_160 = true;
@@ -2962,6 +2973,7 @@ void TestRtspDualTrackAudioAndPeriodicRtcpSr() {
                 }
             } else if (item.first == 3) {
                 if (item.second.size() == 28u && item.second[0] == 0x80u && item.second[1] == 0xC8u) {
+                    if (first_a_sr_idx == SIZE_MAX) first_a_sr_idx = idx;
                     ++tcp_a_sr;
                 }
             }
@@ -2971,6 +2983,27 @@ void TestRtspDualTrackAudioAndPeriodicRtcpSr() {
         EXPECT_TRUE(tcp_a_rtp >= 4u);
         EXPECT_TRUE(saw_a_step_160);
         EXPECT_TRUE(tcp_a_sr >= 2u);
+        EXPECT_TRUE(first_v_sr_idx < first_v_rtp_idx);
+        EXPECT_TRUE(first_a_sr_idx < first_a_rtp_idx);
+        if (tcp_v_srs.size() >= 2u) {
+            auto read_u32 = [](const std::vector<uint8_t>& b, size_t off) -> uint32_t {
+                return (static_cast<uint32_t>(b[off]) << 24) |
+                       (static_cast<uint32_t>(b[off + 1]) << 16) |
+                       (static_cast<uint32_t>(b[off + 2]) << 8) |
+                       static_cast<uint32_t>(b[off + 3]);
+            };
+            const uint64_t ntp0 = (static_cast<uint64_t>(read_u32(tcp_v_srs[0], 8)) << 32) |
+                                  read_u32(tcp_v_srs[0], 12);
+            const uint64_t ntp1 = (static_cast<uint64_t>(read_u32(tcp_v_srs[1], 8)) << 32) |
+                                  read_u32(tcp_v_srs[1], 12);
+            const uint32_t rtp0 = read_u32(tcp_v_srs[0], 16);
+            const uint32_t rtp1 = read_u32(tcp_v_srs[1], 16);
+            const double d_ntp_s = static_cast<double>(ntp1 - ntp0) / 4294967296.0;
+            const double d_rtp_s = static_cast<double>(static_cast<uint32_t>(rtp1 - rtp0)) / 90000.0;
+            // Strict linear clock: |d_ntp - d_rtp| < 2ms (not shifted by the +200ms P-frame PTS).
+            EXPECT_TRUE(d_ntp_s >= 0.0 && d_rtp_s >= 0.0);
+            EXPECT_TRUE((d_ntp_s - d_rtp_s) < 0.002 && (d_rtp_s - d_ntp_s) < 0.002);
+        }
 
         // Verify UDP dual-track responses & packets on all 4 distinct sockets
         EXPECT_EQ(udp_parsed.responses.size(), 5u);

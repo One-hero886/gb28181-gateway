@@ -1,6 +1,8 @@
-# gb28181-gateway (v2)
+# gb28181-gateway (v3)
 
-轻量级 Linux **C++17**、**零第三方库依赖** 的 GB/T 28181 流媒体网关：在 v1 的 SIP 注册鉴权、心跳保活、按需 `INVITE` / 空闲 `BYE`、每流独占动态偶数端口池收流、16 位回绕乱序重排与流式 PS/H.264 解封装基础上，v2 新增 **Catalog 多通道设备目录发现**、**RTP over TCP Passive（RFC 4571）收流** 与 **RTSP 输出** 三大能力；媒体仍经零拷贝共享 `MediaSource` + 1-GOP 秒开缓存实时分发到 **HTTP-FLV (Chunked)**（浏览器 `flv.js` / `ffplay`）与 **RTSP** 客户端。
+轻量级 Linux **C++17**、**零第三方库依赖** 的 GB/T 28181 流媒体网关：在 v2 的 SIP 注册鉴权、心跳保活、Catalog 多通道、按需 `INVITE` / 空闲 `BYE`、每流独占动态偶数端口池（UDP / TCP Passive RFC 4571）、16 位回绕乱序重排与流式 PS 解封装基础上，v3 新增 **H.265（HEVC）双编码接入**（PSM 编码识别 + RFC 7798 RTSP 输出）、**G.711A/U 音频解包与 RTSP 双轨**（含 28 字节 RTCP Sender Report 音画同步）；HTTP-FLV 对 H.265 流明确回 `415` 并提示改用 RTSP，对 H.264+G.711 流默认纯视频、支持 `?audio=1` 可选透传 FLV G.711 音频 Tag。媒体仍经零拷贝共享 `MediaSource` + 1-GOP 秒开缓存实时分发到 **HTTP-FLV (Chunked)**（浏览器 `flv.js` / `ffplay`）与 **RTSP** 客户端。
+
+> **v3 验收状态**：远端（阿里云 ECS，ASan/UBSan，显式 `-j2`）全量 CTest（31/31）与 `scripts/e2e_v3_verify.sh --with-regression`（含 v1 `e2e_verify.sh`、v2 `e2e_v2_verify.sh` 与 v3 全链路）已全部通过。
 
 ---
 
@@ -9,7 +11,7 @@
 ```text
 [国标摄像头 / 自研 gb_simulator（--channels N 多通道 NVR + UDP/TCP Passive 推流）]
    ├── SIP/UDP :5060 / 15060      (REGISTER / 401 Digest MD5 / Keepalive / Catalog / INVITE / ACK / BYE / CANCEL)
-   ├── RTP/UDP :10000-20000       (每流独占 1 个偶数端口，PT=96 MPEG-PS 承载 H.264)
+   ├── RTP/UDP :10000-20000       (每流独占 1 个偶数端口，PT=96 MPEG-PS 承载 H.264/H.265 + G.711)
    └── RTP/TCP Passive :10000-20000 (RFC 4571 2B 长度头 + RTP，设备主动连入网关监听端口)
             │
             ▼
@@ -22,15 +24,15 @@
 │  StreamManager ──► StreamSession (单流故障唯一隔离单元)                         │
 │      │  UDP 收流 或 TCP Passive 监听（共用偶数端口池；RFC 4571 拆帧）            │
 │      │  + RtpReorderBuffer (64 槽, 65535→0 回绕, 40ms 丢包超时)                 │
-│      │  + PsDemuxer (0xBA/BB/BC/E0, 33 位 PTS/DTS 展开, 连续 ES AU 切帧)        │
+│      │  + PsDemuxer (PSM 0x24/0x1B/0x90/0x91 编码识别; H.264/H.265 AU+G.711)   │
 │      │  (上游超时静默自动销毁该流，不影响其他通道)                               │
 │      ▼                                                                       │
-│  MediaSource (shared_ptr<const MediaFrame> 零拷贝 + 最新 SPS/PPS + 1 GOP)      │
-│      ├──► HttpServer :8080 (HTTP-FLV Chunked；?transport=tcp|udp 冷启动覆盖)    │
+│  MediaSource (零拷贝共享 Frame + VPS/SPS/PPS + 1 GOP 缓存)                      │
+│      ├──► HttpServer :8080 (HTTP-FLV Chunked；H.265→415；?audio=1 可选音频)     │
 │      │      ├── GET /live/<20位ChannelID>.flv (Pending 超时 504; 4MB 断慢客)     │
 │      │      ├── GET /api/streams  (设备/通道/活跃流 JSON)                      │
 │      │      └── GET / | /index.html (flv.js 实时预览，按通道点播)               │
-│      └──► RtspServer :8554 (RTSP/1.0 + SDP + RFC 6184 H.264 RTP；TCP 交织/UDP) │
+│      └──► RtspServer :8554 (RTSP/1.0+SDP; H.264/H.265+G.711 双轨+28B RTCP SR)  │
 │             └── RTSP DESCRIBE/SETUP/PLAY/TEARDOWN/GET_PARAMETER               │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -42,13 +44,13 @@
 | `gw_common` | `src/common/` | RFC 1321 MD5、极简 `.toml/.ini` 配置加载 |
 | `gw_reactor` | `src/reactor/` | Linux `epoll + timerfd` 单线程事件循环 |
 | `gw_rtp` | `src/rtp/` | 偶数端口池（`10000–20000`，UDP 与 TCP Passive 共享）、RFC 3550 零拷贝解析、64 槽 16 位回绕重排、非阻塞 UDP 收流、TCP Passive 被动监听与 RFC 4571 拆帧 |
-| `gw_demux` | `src/demux/` | 流式 MPEG-PS 解封装、33 位 PTS/DTS 回绕展开、连续 ES H.264 AU 切帧、Annex-B ↔ AVCC |
+| `gw_demux` | `src/demux/` | 流式 MPEG-PS 解封装、PSM（`0xBC`）编码识别（H.264=`0x1B`/H.265=`0x24`/G.711A=`0x90`/G.711U=`0x91`，无 PSM 回退 H.264 并忽略音频）、33 位 PTS/DTS 回绕展开、H.264/H.265 AU 切帧（`h265_utils`：VPS/SPS/PPS 提取、IRAP 判定、`first_slice_segment_in_pic_flag`）、G.711A/U 音频 PES（`0xC0..0xDF`）20ms/160B 切帧、Annex-B ↔ AVCC/HVCC |
 | `gw_sip` | `src/sip/` | SIP 编解码（多 `Via`/紧凑头）、Digest MD5 鉴权、GB SDP（`y=` SSRC、`TCP/RTP/AVP` + `a=setup`）、`DeviceManager` 多通道目录、`CatalogAssembler` 分片合并、`SipServer` |
-| `gw_media` | `src/media/` | `MediaFrame`、`MediaSource`（1-GOP 缓存 + 中途 SPS/PPS 变更）、`StreamSession`（UDP / TCP Passive 收流、`?transport=tcp\|udp` 覆盖）、`StreamManager` |
-| `gw_http_flv` | `src/http_flv/` | `FlvMuxer`（含 `TimestampExtended` 与 SI24 CTS）、增量 HTTP 解析与安全路由、`HttpServer`（4MB 慢客断连、写预算、Slowloris 超时） |
-| `gw_rtsp` | `src/rtsp/` | RTSP/1.0 报文编解码与路由、SDP（`sprop-parameter-sets`/`profile-level-id`/`a=control`）、RFC 6184 H.264 RTP 打包（Single NALU/FU-A、TCP `$` 交织、UDP）、非阻塞 `RtspServer` 与 `RtspSession`（实现 `MediaSink`） |
+| `gw_media` | `src/media/` | `MediaFrame`/`VideoConfig`/`AudioFrame`、`MediaSource`（H.265 需 VPS+SPS+PPS+IRAP 才就绪；1-GOP 缓存 + 中途参数集变更；音频实时转发不占 GOP 缓存）、`StreamSession`（UDP / TCP Passive 收流、`?transport=tcp\|udp` 覆盖、`video_codec`/`audio_codec` 上报）、`StreamManager` |
+| `gw_http_flv` | `src/http_flv/` | `FlvMuxer`（含 `TimestampExtended` 与 SI24 CTS；G.711 音频 Tag `0x72`/`0x82`）、增量 HTTP 解析与安全路由（`?audio=1\|0`）、`HttpServer`（4MB 慢客断连、写预算、Slowloris 超时；H.265 流回 `415` 附 `rtsp://` 提示并退订） |
+| `gw_rtsp` | `src/rtsp/` | RTSP/1.0 报文编解码与路由、SDP（H.265 `sprop-vps/sps/pps` + 可选 `trackID=1` PCMA/PCMU 双轨）、RFC 6184 H.264 与 RFC 7798 H.265（FU `Type=49` + IRAP 前内联参数集）RTP 打包、`G711RtpPacketizer`（PT=8/0）与 28 字节 RTCP Sender Report、TCP `$` 交织（`0-1`/`2-3`）/ UDP 双端口、非阻塞 `RtspServer` 与 `RtspSession`（实现 `MediaSink`） |
 | `gw_app` | `src/app/`, `src/main.cpp` | 主程序装配（HTTP + RTSP + SIP + 媒体）、CLI 参数解析、端口冲突快速退出、`signalfd` `SIGINT`/`SIGTERM` 优雅停机 |
-| `gw_sim_core` | `tools/gb_simulator/` | 模拟器核心静态库：`sim_catalog` 纯函数（通道 ID/分片 Catalog XML）、多会话（按 `call_id` 隔离）、TCP Passive 推流状态机、`--tcp-framing normal\|coalesce\|split` 与背压 |
+| `gw_sim_core` | `tools/gb_simulator/` | 模拟器核心静态库：`sim_catalog` 纯函数（通道 ID/分片 Catalog XML）、多会话（按 `call_id` 隔离）、TCP Passive 推流状态机、`--tcp-framing normal\|coalesce\|split` 与背压、`OffsetPsPackPesTimestamps` 循环推流音画时间戳同步偏移（视频 `0xE0..0xEF` + 音频 `0xC0..0xDF`，mod 2^33） |
 | `gb_simulator` | `tools/gb_simulator/` | 零依赖 GB28181 模拟推流器（Digest MD5、Keepalive、Catalog 多通道、INVITE/ACK/BYE、固定种子乱序/丢包/回绕注入） |
 
 ---
@@ -58,19 +60,21 @@
 ### 2.1 编译依赖（零第三方 C/C++ 库）
 - Linux（内核支持 `epoll`、`timerfd`、`signalfd`）
 - `g++ >= 8`（C++17）与 `cmake >= 3.16`
-- 端到端验收脚本额外需要：`ffmpeg`、`ffprobe`、`curl`、`tcpdump`、`tshark`、`python3`、`ss`
+- 端到端验收脚本额外需要：`ffmpeg`、`ffprobe`、`curl`、`tcpdump`、`tshark`、`python3`、`ss`；v3 样本生成（`generate_test_ps_v3.sh`）另需 ffmpeg 构建含 `libx265` 与 `libx264` 编码器
 
 ### 2.2 编译
 
 ```bash
 # 默认 Debug 构建开启 -Wall -Wextra -Wpedantic 与 ASan/UBSan
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j
+cmake --build build -j2
 
 # 生产 Release 构建（关闭 Sanitizer）
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_ASAN=OFF
-cmake --build build-release -j
+cmake --build build-release -j2
 ```
+
+> **并行度硬约束**：所有 `cmake --build` 一律显式 `-j1` 或 `-j2`，**禁止无数字的 `-j`**。低内存环境（如 2 核 1.6 GiB、0 Swap 的阿里云 ECS）无上限并行会触发 OOM；验收脚本内置的自动构建同样使用 `--parallel 2`。
 
 编译产出：
 - 网关主程序：`./build/gb28181_gateway`
@@ -147,23 +151,26 @@ cmake --build build-release -j
 2. **按需点播与停流**：首位观众请求 `GET /live/<device_id>.flv` → 网关从 `10000–20000` 取偶数端口并发送国标 `INVITE`（带 `Subject`、`Contact`、SDP `public_ip` 及 10 位十进制 `y=` SSRC，配 Timer A 指数退避重传）→ 收到 `200 OK` 后同步对端 `y=` SSRC 并回复携带 `To tag` 的 `ACK` → 媒体就绪后下发流；所有观众断开 `idle_timeout_ms` 后发送 `BYE`（Pending 期间取消发送 `CANCEL`）并回收端口。
 3. **RTP → PS → H.264 → HTTP-FLV**：
    - `RtpUdpReceiver` 过滤 SSRC 并经 `RtpReorderBuffer` 处理 `65535→0` 回绕与乱序；
-   - `PsDemuxer` 解析 Pack(`0xBA`)/System(`0xBB`)/PSM(`0xBC`)/Video PES(`0xE0`，含 `PES_packet_length=0`)、展开 33 位 PTS/DTS，并在连续 ES 缓冲上按 `first_mb_in_slice == 0` 切分完整 H.264 Access Unit（忽略音频 PES）；
+   - `PsDemuxer` 解析 Pack(`0xBA`)/System(`0xBB`)/PSM(`0xBC`)/Video PES(`0xE0`，含 `PES_packet_length=0`)、展开 33 位 PTS/DTS，按 PSM 声明解包音频 PES（`0xC0..0xDF`；无 PSM 时忽略音频，保持 v1/v2 兼容），并在连续 ES 缓冲上按 `first_mb_in_slice == 0`（H.264）或 `first_slice_segment_in_pic_flag`（H.265）切分完整 Access Unit；
    - `FlvMuxer` 将 Annex-B 转为 AVCC 封装为 FLV Video Tag（写入 `TimestampExtended` 高 8 位与有符号 24 位 `CompositionTime = PTS - DTS`，完整支持含 B 帧码流），以 HTTP/1.1 Chunked 推送。
 4. **v2 Catalog 多通道发现**：设备注册成功后网关发送 `MESSAGE(Query Catalog)`，设备可回复多个 `MESSAGE(Response Catalog)` 分片（同 `SN`/`SumNum`、`<DeviceList Num>` 分片）；`CatalogAssembler` 按期聚合后写入 `DeviceManager` 通道表（`/api/streams` 的 `devices[].channels[]`），`/live/<ChannelID>.flv` 与 `rtsp://.../live/<ChannelID>` 均可按通道点播，`BYE/CANCEL` 按通道独立回收。
 5. **v2 RTP over TCP Passive（RFC 4571）**：`rtp_transport = "tcp_passive"` 或 URL `?transport=tcp` 时，`INVITE` SDP 携带 `m=video <port> TCP/RTP/AVP 96`、`a=setup:passive`、`a=connection:new`，设备回 `a=setup:active` 并主动连接网关端口；网关按 2 字节大端长度头 + RTP 拆帧后进入同一 `RtpReorderBuffer → PsDemuxer → MediaSource` 管线，端口池与回收逻辑与 UDP 共享。
 6. **v2 RTSP 输出**：`DESCRIBE` 返回真实 `SDP`（`sprop-parameter-sets`、`profile-level-id`、`a=control:trackID=0`），`SETUP` 支持 TCP `interleaved=0-1`（`$` 交织）与 UDP `client_port`，`PLAY/TEARDOWN/GET_PARAMETER` 与 `MediaSink` 对接；首个 RTSP 观众同样可按需触发 `INVITE`。
+7. **v3 PSM 编码识别与 H.265 解封装**：PSM（`0xBC`）是编码唯一事实来源（H.264=`0x1B`、H.265=`0x24`、G.711A=`0x90`、G.711U=`0x91`）；H.265 流收齐 VPS(32)/SPS(33)/PPS(34) 且到达首个 IRAP 关键帧（16..21）后才对观众就绪，多 slice 帧按 `first_slice_segment_in_pic_flag` 精确切帧；`GET /api/streams` 的 `streams[]` 新增 `video_codec`（`"h264"|"h265"`）与 `audio_codec`（`"none"|"pcma"|"pcmu"`）。
+8. **v3 G.711 音频与 RTSP 双轨 + RTCP SR**：任意尺寸音频 PES 规范化为 20ms（160 字节）8kHz 单声道帧（90kHz PTS 展开、33 位回绕单调递增）；流含音频时 `DESCRIBE` 返回双轨 SDP（`trackID=0` 视频 + `trackID=1` `PCMA/8000` 或 `PCMU/8000`），`SETUP` 支持单/双轨（TCP 交织 `0-1`/`2-3` 或 UDP 双独立端口），在每轨首包 RTP 之前发送初始 28 字节 RTCP Sender Report（RFC 3550）并每 5 秒按单次线性单调时钟锚点周期推进，避免 B 帧重排导致时间轴回跳；纯视频流保持单轨 v2 兼容。
+9. **v3 HTTP-FLV H.265 拒绝与可选音频**：对 H.265 流请求 `GET /live/<id>.flv` 立即返回 `415 Unsupported Media Type`（正文含 `rtsp://<ip>:<port>/live/<id>` 提示）并退订，不影响同流的 RTSP 观众；H.264+G.711 流默认纯视频（FLV 头 `hasAudio=0`，保护浏览器 `flv.js`），URL 带 `?audio=1` 时返回 `hasAudio=1` 的 FLV 头并透传 PCMA（`0x72`）/PCMU（`0x82`）音频 Tag。
 
 ---
 
 ## 5. 测试与端到端验收
 
-### 5.1 单元测试与固定十六进制样本（28 个 CTest 套件）
+### 5.1 单元测试与固定十六进制样本（31 个 CTest 套件）
 
 ```bash
 ctest --test-dir build --output-on-failure
 ```
 
-覆盖范围：RFC 3550 复杂包头与畸形防御（B1–B2）、16 位回绕重排与端口池（B3–B4）、MPEG-PS/PSM/33 位 PTS 回绕/跨 PES 撕裂/Annex-B→AVCC（C1–C4）、MD5/Digest/多 Via/紧凑头/设备状态机（A1–A3）、INVITE/ACK/BYE/CANCEL/GOP 缓存、FLV/CTS/TimestampExtended/Chunked/HTTP 安全路由/慢客隔离（D1–D4）、模拟器分包与 `GatewayApp` 回环集成；v2 新增 Catalog 编解码与多通道组装、`RFC 4571` 拆帧与 TCP Passive SDP、TCP Passive 回环、RTSP 报文/SDP Base64/H.264 RTP 打包/`RtspServer` 及模拟器 `sim_catalog` 与 `--tcp-framing` CLI 固定样本用例。
+覆盖范围：RFC 3550 复杂包头与畸形防御（B1–B2）、16 位回绕重排与端口池（B3–B4）、MPEG-PS/PSM/33 位 PTS 回绕/跨 PES 撕裂/Annex-B→AVCC（C1–C4）、MD5/Digest/多 Via/紧凑头/设备状态机（A1–A3）、INVITE/ACK/BYE/CANCEL/GOP 缓存、FLV/CTS/TimestampExtended/Chunked/HTTP 安全路由/慢客隔离（D1–D4）、模拟器分包与 `GatewayApp` 回环集成；v2 新增 Catalog 编解码与多通道组装、`RFC 4571` 拆帧与 TCP Passive SDP、TCP Passive 回环、RTSP 报文/SDP Base64/H.264 RTP 打包/`RtspServer` 及模拟器 `sim_catalog` 与 `--tcp-framing` CLI 固定样本用例；v3 新增 PSM 编码识别与 H.265 解包（`h265_utils` VPS/SPS/PPS/IRAP/多 slice）、RFC 7798 FU 分片重组与 H.265 SDP、G.711 粘包/拆包/回绕切帧、`G711RtpPacketizer` 与 28 字节 RTCP SR 布局、HTTP-FLV `415`/`?audio=1`（`0x72`/`0x82` Tag）以及模拟器音频 PES 循环偏移（音画 lock-step 回绕）固定样本用例。
 
 ### 5.2 生成确定性含 B 帧 MPEG-PS 样本
 
@@ -209,7 +216,40 @@ BUILD_DIR=/path/to/build bash scripts/e2e_v2_verify.sh         # 覆盖构建目
 
 说明：全量 CTest 与 E2E 分离，验收时单独执行 `ctest --test-dir build --output-on-failure`；`split` 模式受源头背压影响，3 秒内帧数可少于 `normal`，但要求 `tcp_frames_dropped=0` 且 0 错码。
 
-### 5.5 阿里云安全组放行说明
+### 5.5 v3 多编码样本生成与一键环回验收（`scripts/e2e_v3_verify.sh`）
+
+#### v3 确定性多编码国标 PS 样本
+
+```bash
+bash scripts/generate_test_ps_v3.sh                          # 默认 h265+pcma → test_v3_h265_pcma.ps
+bash scripts/generate_test_ps_v3.sh h265+pcma /tmp/a.ps      # H.265 + G.711A
+bash scripts/generate_test_ps_v3.sh h264+pcma /tmp/b.ps      # H.264 + G.711A
+bash scripts/generate_test_ps_v3.sh h265+pcmu /tmp/c.ps      # H.265 + G.711U（可选组合）
+```
+
+生成器先用 `ffmpeg`（`testsrc` + 固定噪声 seed 的 `libx265`/`libx264` 含 B 帧裸流 + 440Hz 8kHz 单声道 `pcm_alaw`/`pcm_mulaw`）产出确定性源，再由内嵌 Python 封装为标准国标 MPEG-2 PS：`0xBA` Pack Header + `0xBB` System Header + `0xBC` PSM（`0x24`/`0x1B`/`0x90`/`0x91` 映射，含 MPEG-2 非反射 CRC-32）+ `0xE0` 视频 PES（PTS+DTS，时间戳取自容器权威值）+ `0xC0` 音频 PES（160B/20ms）；每个关键帧 Pack 重发 `0xBB`+`0xBC`（贴近真实国标摄像头）。脚本内置 B 帧数、ES 尺寸对齐、PES/Pack 计数与 `ffprobe` 编码识别自检。
+
+#### v3 一键环回验收
+
+```bash
+bash scripts/e2e_v3_verify.sh                     # 缺二进制时自动 ASan/UBSan 构建（--parallel 2）
+bash scripts/e2e_v3_verify.sh --keep-artifacts    # 保留日志、PS/FLV/MKV 与 pcap
+bash scripts/e2e_v3_verify.sh --no-build          # 跳过自动构建，直接用 BUILD_DIR 既有二进制
+bash scripts/e2e_v3_verify.sh --with-regression   # 一并执行全量 CTest + v1 + v2 回归
+BUILD_DIR=/path/to/build bash scripts/e2e_v3_verify.sh
+```
+
+脚本使用隔离端口（SIP `15160`、HTTP `18180`、RTSP `18654`、RTP 池 `19300–19340`），全局 `rtp_transport="tcp_passive"` 接入，两幕编排（同网关顺序接入 H.265 与 H.264 模拟器），内置 `trap` 兜底清理与 30 分钟看门狗（超时报告卡住的步骤名），自动完成：
+
+- **场景 1（H.265+G.711A 主链路）**：TCP Passive 接入，RTSP(TCP) 8s 双轨录制（Matroska `.mkv`）+ RTSP(UDP) 8s 并发拉流——`ffprobe` 识别 `hevc` + `pcm_alaw`（8000Hz mono）、`ffmpeg -v error` 0 错码、音画双轨 `last-pts` 差与时间跨度 `span` 差均 ≤ 250ms；
+- **415 隔离**：同流并发请求 HTTP-FLV 断言 `415` + `rtsp://` 提示，同期两路 RTSP 观众 0 中断 0 错码；
+- **场景 2（H.264+G.711A 三路共存）**：同流并发 HTTP-FLV 默认（纯视频 `0x01` 头、0 音频 Tag）、HTTP-FLV `?audio=1`（`0x05` 头 + `0x72` PCMA Tag + `ffprobe` `pcm_alaw`）与 RTSP 双轨，`/api/streams` 断言 `sinks=3`；
+- **tshark 协议核验**：RTSP 双 `SETUP`（`trackID=0`/`trackID=1`）、H.265 SDP（`sprop-vps/sps/pps`）、PCMA `rtp.p_type==8`、RTCP SR `rtcp.pt==200`、HTTP `415`；
+- **收尾**：模拟器与网关 `SIGINT` 退出码 0、ASan/UBSan 0 报告 0 泄漏、端口 100% 归还（RTP 池 UDP+TCP 与 SIP/HTTP/RTSP）。
+
+> **实测结果**：远端（阿里云 ECS，ASan/UBSan，`cmake --build build -j2` 0 告警）全量 31/31 CTest、`e2e_verify.sh`（v1）、`e2e_v2_verify.sh`（v2）与 `e2e_v3_verify.sh --with-regression`（v3，22/22 项）均已全绿通过。
+
+### 5.6 阿里云安全组放行说明
 
 | 用途 | 协议/端口 | 说明 |
 | :--- | :--- | :--- |

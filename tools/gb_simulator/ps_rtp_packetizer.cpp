@@ -170,13 +170,18 @@ bool ExtractFirstVideoPesDts(const std::vector<uint8_t>& pack, int64_t& dts_out)
     return false;
 }
 
+bool IsPesStreamId(uint8_t id) {
+    // ISO/IEC 13818-1 Table 2-18: 0xC0..0xDF audio PES, 0xE0..0xEF video PES.
+    return (id >= 0xC0 && id <= 0xDF) || (id >= 0xE0 && id <= 0xEF);
+}
+
 } // namespace
 
 void OffsetPsPackPesTimestamps(std::vector<uint8_t>& pack, int64_t delta_90k) {
     if (delta_90k == 0 || pack.size() < 14) return;
     for (size_t i = 0; i + 9 <= pack.size(); ++i) {
         if (pack[i] == 0x00 && pack[i + 1] == 0x00 && pack[i + 2] == 0x01 &&
-            pack[i + 3] >= 0xE0 && pack[i + 3] <= 0xEF &&
+            IsPesStreamId(pack[i + 3]) &&
             (pack[i + 6] & 0xC0u) == 0x80u) {
             const uint8_t pts_dts_flags = (pack[i + 7] >> 6) & 0x03u;
             const uint8_t hdr_len = pack[i + 8];

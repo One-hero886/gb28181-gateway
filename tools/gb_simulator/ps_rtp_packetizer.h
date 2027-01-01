@@ -31,8 +31,10 @@ std::vector<std::vector<uint8_t>> ApplyDeterministicRtpFaults(
     std::vector<std::vector<uint8_t>> packets,
     const RtpFaultConfig& cfg);
 
-// Adds delta_90k (mod 2^33) to all MPEG-2 video PES PTS/DTS timestamps in a PS pack
-// so looping a recorded .ps file preserves monotonic PTS/DTS and exact B-frame CTS.
+// Adds delta_90k (mod 2^33) to all MPEG-2 PES PTS/DTS timestamps in a PS pack —
+// video PES (0xE0..0xEF) and audio PES (0xC0..0xDF) alike — so looping a recorded
+// .ps file keeps A/V timestamps advancing in lock-step (audio never jumps back)
+// while preserving exact B-frame CTS.
 void OffsetPsPackPesTimestamps(std::vector<uint8_t>& pack, int64_t delta_90k);
 
 // Measures one loop cycle's 90kHz DTS span directly from PS packs (independent of playback --fps).

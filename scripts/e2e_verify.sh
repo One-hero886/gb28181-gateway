@@ -145,6 +145,9 @@ idle_timeout_ms = 800
 [http]
 http_port = ${HTTP_PORT}
 slow_client_max_bytes = 4194304
+
+[rtsp]
+rtsp_port = 0
 EOF
 
 wait_http_ready() {
